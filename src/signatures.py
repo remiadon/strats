@@ -1,6 +1,6 @@
 import datetime as dt
 from itertools import product
-from math import factorial
+from math import exp, expm1, factorial
 from typing import Mapping, Tuple
 
 import numpy as np
@@ -74,6 +74,55 @@ def signature(*exprs: pl.Expr, level: int = 2) -> Mapping[Tuple[str], pl.Expr]:
 
     return sigs
 
+
+def ew_signature(
+    *exprs: pl.Expr, decays: float | Mapping[str, float], level: int = 2
+) -> Mapping[Tuple[str], pl.Expr]:
+    """
+    Exponentially weighted signature (Bloch, Cohen, Lyons et al., arXiv:2603.19198,
+    diagonal case). Same contract as ``signature``, but the past fades instead of
+    leaving a window: an increment k rows old weighs exp(-decay * k) in each letter
+    it fills, so there is no ``rolling`` step.
+
+    ``decays`` is a rate per row, ``log(2) / half_life``: one float for every channel,
+    or ``{name: rate}``. 0 gives back ``signature``. Nulls count as no move.
+    The result stays group-like, so ``log(ew_signature(...))`` is exact.
+    """
+    assert not any((expr.meta.has_multiple_outputs() for expr in exprs)), "all expressions in `exprs` must project to a single expression"
+    names = [e.meta.output_name() for e in exprs]
+    incs = {n: e.fill_null(0.0) for n, e in zip(names, exprs)}
+    rate = decays if isinstance(decays, Mapping) else dict.fromkeys(names, decays)
+    assert all(rate[n] >= 0 for n in names), "decays must be >= 0"
+    first_row = incs[names[0]].shift(1).is_null()
+
+    def local(word):  # (1/d!) * dX_1 * ... * dX_d, this row's own segment
+        out = pl.lit(1 / factorial(len(word)))
+        for idx in word:
+            out = out * incs[idx]
+        return out
+
+    def decayed_cum_sum(b: pl.Expr, r: float) -> pl.Expr:
+        # z_k = exp(-r) z_{k-1} + b_k: ewm_mean(adjust=False) fed b / alpha, and b alone on row 0.
+        # b is referenced once on purpose: it embeds every prefix, so a second reference doubles the plan per level.
+        if r == 0:
+            return b.cum_sum()
+        alpha = -expm1(-r)
+        return (b * pl.when(first_row).then(1.0).otherwise(1 / alpha)).ewm_mean(alpha=alpha, adjust=False)
+
+    # shortcut: each row's increment arrives whole at the end of its row (the usual EWMA convention),
+    # not spread along its segment; matters only for half-lives of a few rows.
+    sigs = {}
+    for d in range(1, level + 1):
+        for word in product(names, repeat=d):
+            term = local(word)
+            for split in range(1, d):
+                prefix = word[:split]
+                carried = exp(-sum(rate[i] for i in prefix))  # the prefix ages one row before the suffix lands
+                term = term + pl.lit(carried) * sigs[prefix].shift(1).fill_null(0.0) * local(word[split:])
+            sigs[word] = decayed_cum_sum(term, sum(rate[i] for i in word))
+    return sigs
+
+
 def log(
     sigs: Mapping[Tuple[str, ...], pl.Expr],
 ) -> Mapping[Tuple[str, ...], pl.Expr]:
@@ -90,6 +139,7 @@ def log(
 
         log(signature(...))           # global log-signature
         log(rolling(signature(...)))  # rolling log-signature
+        log(ew_signature(...))        # exponentially weighted log-signature
     """
     level = max(len(k) for k in sigs)
     channels = [k[0] for k in sigs if len(k) == 1]
@@ -222,14 +272,14 @@ def rolling(
     No DataFrame is touched here.  The returned mapping is applied to a
     DataFrame by the caller, e.g.::
 
-        sigs = global_signature(pl.col("A").diff(), pl.col("B").diff(), level=2)
+        sigs = signature(pl.col("A").diff(), pl.col("B").diff(), level=2)
         gs_df = df.select([v.alias(",".join(k)) for k, v in sigs.items()])
         result_30 = gs_df.select([v.alias(",".join(k)) for k, v in rolling(sigs, 30).items()])
 
     Parameters
     ----------
     sigs         : Mapping[Tuple[str, ...], pl.Expr]
-        Output of ``global_signature()``.
+        Output of ``signature()``.
     window_size : int
 
     Returns
@@ -510,3 +560,31 @@ if __name__ == '__main__':
     print("LOG-SIG dimensionality reduction verified")
 
     print("ALL LOG-SIGNATURE TESTS PASSED")
+
+    ############################################################################
+    # EXPONENTIALLY WEIGHTED SIGNATURE TESTS
+    ############################################################################
+    as_frame = lambda sigs, frame: frame.select(**{",".join(k): v for k, v in sigs.items()})
+
+    ### decays=0 is the plain signature, also through log
+    df = pl.from_numpy(np.random.rand(500, 3), schema=list('ABC'))
+    for lvl in (2, 3):
+        plain = signature(*map(to_diff, 'ABC'), level=lvl)
+        ew = ew_signature(*map(to_diff, 'ABC'), decays=0.0, level=lvl)
+        polars.testing.assert_frame_equal(as_frame(plain, df), as_frame(ew, df))
+        polars.testing.assert_frame_equal(as_frame(log(plain), df), as_frame(log(ew), df))
+    print("EW-SIG with decays=0 matches signature and log(signature)")
+
+    ### decays>0: the last row is the plain signature of the path whose increments are
+    ### reweighted by their age, so esig checks both ew_signature and log on top of it
+    inc = np.random.randn(40, 3)  # raw increments: a non-zero first row exercises the ewm start
+    rates = {'A': np.log(2) / 5, 'B': np.log(2) / 21, 'C': 0.0}
+    age = np.arange(len(inc))[::-1, None]
+    path = np.vstack([np.zeros((1, 3)), np.cumsum(inc * np.exp(-age * np.array(list(rates.values()))), axis=0)])
+    for lvl in (2, 3):
+        ew = ew_signature(*map(pl.col, 'ABC'), decays=rates, level=lvl)
+        numpy.testing.assert_array_almost_equal(
+            esig.stream2logsig(path, depth=lvl),
+            as_frame(log(ew), pl.from_numpy(inc, schema=list('ABC'))).row(-1),
+        )
+    print("EW-SIG decays>0 matches esig on the age-reweighted path (depth 2 & 3), through log")
