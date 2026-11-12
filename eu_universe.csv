@@ -1,0 +1,97 @@
+ticker,sector
+ASML.AS,Technology
+SAP.DE,Technology
+NOKIA.HE,Technology
+CAP.PA,Technology
+ATO.PA,Technology
+PRX.AS,Technology
+ADYEN.AS,Technology
+TEMN.SW,Technology
+LOGITECH.SW,Technology
+DASSN.SW,Technology
+NESTE.HE,Energy
+ORSTED.CO,Energy
+VWS.CO,Energy
+EDPR.LS,Energy
+SCATC.OL,Energy
+IBE.MC,Energy
+ENEL.MI,Energy
+ENGI.PA,Energy
+RWE.DE,Energy
+VER.VI,Energy
+NOVOB.CO,Healthcare
+NOVO-B.CO,Healthcare
+STMN.SW,Healthcare
+GMAB.CO,Healthcare
+LONN.SW,Healthcare
+ROG.SW,Healthcare
+NOVN.SW,Healthcare
+UCB.BR,Healthcare
+GETI-B.ST,Healthcare
+COLO-B.CO,Healthcare
+ULVR.L,Consumer Staples
+NESN.SW,Consumer Staples
+BN.PA,Consumer Staples
+HENKA.DE,Consumer Staples
+ESSITY-B.ST,Consumer Staples
+OR.PA,Consumer Staples
+GIVN.SW,Consumer Staples
+BEI.DE,Consumer Staples
+DSM.AS,Consumer Staples
+RI.PA,Consumer Staples
+CRH.L,Materials
+SIKA.SW,Materials
+AKZA.AS,Materials
+UMI.BR,Materials
+LXS.DE,Materials
+SY1.DE,Materials
+WCH.DE,Materials
+YAR.OL,Materials
+CRDA.L,Materials
+KRX.IR,Materials
+SU.PA,Industrials
+ABB.ST,Industrials
+ATCO-A.ST,Industrials
+SIE.DE,Industrials
+KNEBV.HE,Industrials
+DSV.CO,Industrials
+LR.PA,Industrials
+WRT1V.HE,Industrials
+AALB.AS,Industrials
+NIBE-B.ST,Industrials
+NDA-FI.HE,Financials
+INGA.AS,Financials
+DANSKE.CO,Financials
+BNP.PA,Financials
+CS.PA,Financials
+ZURN.SW,Financials
+ALV.DE,Financials
+ISP.MI,Financials
+SREN.SW,Financials
+NN.AS,Financials
+RHM.DE,Defence
+SAAB-B.ST,Defence
+HO.PA,Defence
+LDO.MI,Defence
+IND.MC,Defence
+HALN.DE,Defence
+KOG.OL,Defence
+QQ.L,Defence
+CHG.L,Defence
+BA.L,Defence
+MRPS.PA,Defence
+VCT.L,Defence
+DRSYS.DE,Defence
+KNOS-B.ST,Defence
+SFR.PA,Defence
+SGO.PA,Construction & Real Estate
+WBSV.VI,Construction & Real Estate
+VIE.PA,Construction & Real Estate
+FGR.PA,Construction & Real Estate
+VNA.DE,Construction & Real Estate
+EN.PA,Construction & Real Estate
+SEGRO.L,Construction & Real Estate
+VOW3.DE,Consumer Discretionary
+BMW.DE,Consumer Discretionary
+STLAM.MI,Consumer Discretionary
+VK.PA,Consumer Discretionary
