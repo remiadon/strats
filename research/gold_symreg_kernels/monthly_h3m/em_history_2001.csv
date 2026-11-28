@@ -1,0 +1,4 @@
+iteration,gate,tau,expert_1,expert_2,share_regime_1,switched,val_r2,fold
+0,d_gs10 + r_nasdaq + 1.90495652982399*r_usd + term,1.1835542385106468,"Lag(EW(Lag(Lag(EW(d_tb3, 26.0), 23)**2, 23)**2, 9.75)**2, 13)","r_cpi + r_usd*Lag(r_claims, 13) + Lag(r_claims, 13) + Lag(r_claims, 17) + Lag(EW(r_gold, 3.77), 4)",0.5520833333333334,0.1875,-0.17695465053877757,2001-01-01
+1,"r_nasdaq + r_usd - EW(r_m2, 2.21)",-0.496764705065823,"unrate + Lag(EW(d_real3m, 10.7), 10) - Lag(EW(r_usd, 104.0), 7)","EW(r_m2*EW(r_m2*EW(r_gold, 14.3), 2.99), 0.562) + Lag(r_gold, 4)",0.4895833333333333,0.16666666666666666,-1.6884699984288223,2001-01-01
+2,"cpi_yoy + r_nasdaq + r_usd - EW(cpi_yoy, 2.87) - 1",-7.15593053964207,"credit + Lag(EW(mcap_gdp, 4.0), 5) + Lag(EW(r_usd, 4.88), 12)","gs10 + EW(r_m2*EW(r_m2*EW(r_gold, 17.3), 1.12), 0.604) + Lag(r_gold, 4)",0.625,0.15625,-3.1124639737623454,2001-01-01
