@@ -305,3 +305,70 @@ def month_end_rows(weekly: pl.DataFrame, horizon: int) -> pl.DataFrame:
     w = weekly.select("date").with_row_index("row").with_columns(month=pl.col("date").dt.truncate("1mo"))
     me = w.group_by("month").agg(pl.col("date").max(), pl.col("row").max()).sort("month")
     return me.join(y, on="month", how="left")
+
+
+# ============================================================================================ daily gold, weekly target
+def gold_daily() -> pl.DataFrame:
+    """
+    Daily gold price in USD/oz (``date``, ``gold``). Sources, in order:
+
+    1. a local CSV: ``$GOLD_DAILY_CSV`` or ``data/gold_daily.csv``, with a date column and one price column
+       (e.g. the LBMA PM fixing exported from lbma.org.uk, or any daily XAU/USD series);
+    2. the LBMA JSON feed (``prices.lbma.org.uk``), 3. stooq (``stooq.com``), both need network access.
+    """
+    import json
+    import os
+
+    path = pathlib.Path(os.environ.get("GOLD_DAILY_CSV", ROOT / "data" / "gold_daily.csv"))
+    if path.exists():
+        df = pl.read_csv(path, try_parse_dates=True)
+        date_col = next(c for c in df.columns if df[c].dtype in (pl.Date, pl.Datetime))
+        price_col = next(c for c in df.columns if c.lower() in ("gold", "price", "close", "usd", "usd_pm", "value")
+                         or df[c].dtype.is_float())
+        return df.select(pl.col(date_col).cast(pl.Date).alias("date"), pl.col(price_col).cast(pl.Float64).alias("gold")) \
+                 .drop_nulls().filter(pl.col("gold") > 0).sort("date")
+    errors = []
+    try:
+        rows = json.loads(_get("https://prices.lbma.org.uk/json/gold_pm.json"))
+        return pl.DataFrame({"date": [r["d"] for r in rows], "gold": [r["v"][0] for r in rows]}) \
+                 .with_columns(pl.col("date").str.to_date()).filter(pl.col("gold") > 0).sort("date")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"LBMA: {e}")
+    try:
+        df = pl.read_csv(_get("https://stooq.com/q/d/l/?s=xauusd&i=d"), try_parse_dates=True)
+        return df.select(pl.col("Date").alias("date"), pl.col("Close").alias("gold")).sort("date")
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"stooq: {e}")
+    raise RuntimeError(
+        "no daily gold source available. Put a CSV (date, price) at data/gold_daily.csv or point GOLD_DAILY_CSV "
+        "at one, or allow network access to prices.lbma.org.uk / stooq.com. Tried: " + "; ".join(errors)
+    )
+
+
+def weekly_panel_daily_gold(start: dt.date = dt.date(1986, 1, 3)) -> pl.DataFrame:
+    """``weekly_panel`` with ``gold`` replaced by the log *weekly average* of daily prices, known on the Friday
+    closing the week (so ``mom`` becomes a 26-week momentum of weekly gold)."""
+    w = weekly_panel(start)
+    g = gold_daily().group_by(_friday(pl.col("date")).alias("date")).agg(pl.col("gold").mean()).sort("date")
+    w = w.drop("gold", "mom").join(g, on="date", how="left").with_columns(pl.col("gold").forward_fill(limit=2).log())
+    return w.with_columns(mom=pl.col("gold") - pl.col("gold").shift(26))
+
+
+def weekly_rows(weekly: pl.DataFrame, horizon_weeks: int) -> pl.DataFrame:
+    """Every Friday as a sample, target ``y = log Gw[t+H] - log Gw[t]`` on weekly average gold."""
+    return weekly.select("date", y=pl.col("gold").shift(-horizon_weeks) - pl.col("gold")).with_row_index("row")
+
+
+RETURN_CHANNELS = [f"r_{c}" for c in PATH_CHANNELS]          # weekly log changes of trending series
+CHANGE_CHANNELS = [f"d_{c}" for c in ("tb3", "gs10", "term", "credit", "nfci", "real3m")]
+
+
+def kernel_channels(weekly: pl.DataFrame) -> pl.DataFrame:
+    """Stationary inputs for ``src.kernels``: increments of trending series (``r_*``), levels of stationary series,
+    weekly changes of market rates and spreads (``d_*``). Kernels (EW signatures ...) are built on these by SR."""
+    return weekly.select(
+        "date", "mom",
+        *[pl.col(c).diff().alias(f"r_{c}") for c in PATH_CHANNELS],
+        *STATIONARY_CHANNELS,
+        *[pl.col(c[2:]).diff().alias(c) for c in CHANGE_CHANNELS],
+    )

@@ -224,7 +224,7 @@ def test_evolve_with_kernel_operators_learns_half_life():
     sf = sr.SeriesFrame(df)
     y = sf.evaluate([target], rows)[:, 0] + 0.01 * rng.normal(size=len(rows))
     ops = list(sr.BASES) + K.operators(ews=(4, 13, 52), ews2_h=(), haar_h=(), qv_h=(), lags=(1,))
-    hof = sr.evolve_ts(sf, rows, y, pool=[sp.Symbol(c) for c in df.columns], bases=ops, params=K.KernelParams,
+    hof = sr.evolve_ts(sf, rows, y, pool=[sp.Symbol(c) for c in df.columns], bases=ops, params=K.KernelParams(),
                        population_size=150, generations=12, max_complexity=12, seeds=(0, 1), n_jobs=2)
     best = hof.iloc[0]
     hs = [float(n.args[1]) for n in K.kernel_nodes(best.expr) if isinstance(n, K.EW)]

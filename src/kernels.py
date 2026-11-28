@@ -165,15 +165,15 @@ def kernel_nodes(expr: sp.Expr) -> list[sp.Expr]:
     return sorted(expr.atoms(EW, Lag), key=sp.default_sort_key)
 
 
-def is_valid(expr: sp.Expr, max_kernels: int = 8) -> bool:
+def is_valid(expr: sp.Expr, max_kernels: int = 8, h_max: float = H_BOUNDS[1], lag_max: int = LAG_BOUNDS[1]) -> bool:
     nodes = kernel_nodes(expr)
     if len(nodes) > max_kernels:
         return False
     for n in nodes:
         p = n.args[1]
-        if isinstance(n, EW) and not (p.is_Number and H_BOUNDS[0] <= float(p) <= H_BOUNDS[1]):
+        if isinstance(n, EW) and not (p.is_Number and H_BOUNDS[0] <= float(p) <= h_max):
             return False
-        if isinstance(n, Lag) and not (p.is_Integer and LAG_BOUNDS[0] <= int(p) <= LAG_BOUNDS[1]):
+        if isinstance(n, Lag) and not (p.is_Integer and LAG_BOUNDS[0] <= int(p) <= lag_max):
             return False
     return True
 
@@ -186,40 +186,48 @@ def complexity(expr: sp.Expr) -> int:
     return len(nodes - params)
 
 
-def _with_param(node, p):
+def _with_param(node, p, h_max=H_BOUNDS[1], lag_max=LAG_BOUNDS[1]):
     if isinstance(node, EW):
-        return EW(node.args[0], h_(p))
-    k = int(round(min(max(p, LAG_BOUNDS[0]), LAG_BOUNDS[1])))
+        return EW(node.args[0], h_(min(p, h_max)))
+    k = int(round(min(max(p, LAG_BOUNDS[0]), lag_max)))
     return Lag(node.args[0], sp.Integer(k))
 
 
 class KernelParams:
-    """Parameter-learning strategy for ``symreg.evolve_ts``: the sites are the EW / Lag nodes of an expression."""
+    """
+    Parameter-learning strategy for ``symreg.evolve_ts``: the sites are the EW / Lag nodes of an expression.
+    ``h_max`` / ``lag_max`` cap how slow kernels may get, e.g. for regime gates, where a 2-year half-life turns a
+    gate into a time dummy.
+    """
+
+    def __init__(self, h_max: float = H_BOUNDS[1], lag_max: int = LAG_BOUNDS[1]):
+        self.h_max, self.lag_max = h_max, lag_max
 
     complexity = staticmethod(complexity)
-    is_valid = staticmethod(is_valid)
+
+    def is_valid(self, expr):
+        return is_valid(expr, h_max=self.h_max, lag_max=self.lag_max)
 
     @staticmethod
     def sites(expr):
         return kernel_nodes(expr)
 
-    @staticmethod
-    def variants(expr, node, factors=(0.5, 0.75, 1.33, 2.0)):
+    def variants(self, expr, node, factors=(0.5, 0.75, 1.33, 2.0)):
         p = float(node.args[1])
         out = []
         for f in factors:
-            new = _with_param(node, p * f if isinstance(node, EW) else p + round(np.sign(f - 1) * max(1, p * abs(f - 1))))
+            q = p * f if isinstance(node, EW) else p + round(np.sign(f - 1) * max(1, p * abs(f - 1)))
+            new = _with_param(node, q, self.h_max, self.lag_max)
             if new != node:
                 out.append(expr.xreplace({node: new}))
         return out
 
-    @staticmethod
-    def mutate(expr, node, rs, scale=0.35):
+    def mutate(self, expr, node, rs, scale=0.35):
         p = float(node.args[1])
         new = p * math.exp(rs.normal(0.0, scale))
         if isinstance(node, Lag) and int(round(new)) == int(p):
             new = p + rs.choice([-1, 1])
-        return expr.xreplace({node: _with_param(node, new)})
+        return expr.xreplace({node: _with_param(node, new, self.h_max, self.lag_max)})
 
     @staticmethod
     def new_terminals(expr):
