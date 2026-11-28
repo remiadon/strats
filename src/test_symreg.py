@@ -170,6 +170,68 @@ def test_recurrence():
     print("recurrence OK")
 
 
+# ------------------------------------------------------------------------------------------- kernels in sympy
+def test_sympy_kernels_match_ew_signature():
+    from . import kernels as K
+    from .signatures import ew_signature
+
+    rng = np.random.default_rng(8)
+    df = pl.DataFrame({"u": rng.normal(size=300), "v": rng.normal(size=300)})
+    u, v = sp.symbols("u v")
+    for h in (3.0, 13.0):
+        ref = df.select(**{"/".join(k): e for k, e in
+                           ew_signature(pl.col("u"), pl.col("v"), decays=np.log(2) / h, level=2).items()})
+        got = sr.evaluate([K.ews1(u, h), K.ews2(u, v, h), K.ews2(v, u, h)], df)
+        np.testing.assert_allclose(got[:, 0], ref["u"].to_numpy(), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(got[:, 1], ref["u/v"].to_numpy(), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(got[:, 2], ref["v/u"].to_numpy(), rtol=1e-9, atol=1e-9)
+        # shuffle identity, numerically: S^uu = (S^u)^2 / 2
+        P = sr.evaluate([K.ews2(u, u, h), K.ews1(u, h) ** 2 / 2], df)
+        np.testing.assert_allclose(P[:, 0], P[:, 1], rtol=1e-9, atol=1e-9)
+    print("sympy kernels OK  : ews1 / ews2 match signatures.ew_signature, shuffle identity holds")
+
+
+def test_sympy_kernel_algebra():
+    from . import kernels as K
+
+    u, v = sp.symbols("u v")
+    EW, Lag = K.EW, K.Lag
+    h = K.h_(13)
+    assert K.haar(u, 13) + K.ews1(u, 26) == K.ews1(u, 13)            # EW Haar is a difference of two signatures
+    assert EW(u + 2 * v, h) == EW(u, h) + 2 * EW(v, h)                 # linear
+    assert EW(Lag(u, 2), h) == Lag(EW(u, h), 2)                        # shift invariant, lags pulled out
+    assert Lag(Lag(u, 1), sp.Integer(3)) == Lag(u, 4) and Lag(u, 0) == u
+    assert K.ews1(u, 13) - K.ews1(u, 13) == 0
+    assert K.ews2(u, u, 13) == K.ews1(u, 13) ** 2 / 2                 # shuffle identity, symbolically
+    # kernels sharing EW nodes are cheaper than the sum of their parts
+    a, b = K.haar(u, 13), K.ews2(u, v, 13)
+    assert K.complexity(a + b) < K.complexity(a) + K.complexity(b)
+    # the polars plan of a population shares the EW nodes
+    df = pl.DataFrame({"u": np.random.default_rng(9).normal(size=50), "v": np.zeros(50)})
+    P = sr.evaluate([a, b, K.ews1(u, 13)], df)
+    assert np.isfinite(P).all()
+    print("kernel algebra OK : haar(u,13) + ews1(u,26) == ews1(u,13), EW linear / shift-invariant")
+
+
+def test_evolve_with_kernel_operators_learns_half_life():
+    from . import kernels as K
+
+    rng = np.random.default_rng(10)
+    n = 600
+    df = pl.DataFrame({"ru": rng.normal(size=n), "rv": rng.normal(size=n), "z": rng.normal(size=n)})
+    target = K.ews1(sp.Symbol("ru"), 20)
+    rows = np.arange(150, n)
+    sf = sr.SeriesFrame(df)
+    y = sf.evaluate([target], rows)[:, 0] + 0.01 * rng.normal(size=len(rows))
+    ops = list(sr.BASES) + K.operators(ews=(4, 13, 52), ews2_h=(), haar_h=(), qv_h=(), lags=(1,))
+    hof = sr.evolve_ts(sf, rows, y, pool=[sp.Symbol(c) for c in df.columns], bases=ops, params=K.KernelParams,
+                       population_size=150, generations=12, max_complexity=12, seeds=(0, 1), n_jobs=2)
+    best = hof.iloc[0]
+    hs = [float(n.args[1]) for n in K.kernel_nodes(best.expr) if isinstance(n, K.EW)]
+    assert best.r2 > 0.99 and any(abs(h - 20) / 20 < 0.15 for h in hs), (best.expr, best.r2)
+    print(f"kernel GP OK      : {best.expr} (r2={best.r2:.4f})")
+
+
 if __name__ == "__main__":
     test_to_polars_matches_sympy()
     test_linear_scaling()
@@ -180,4 +242,7 @@ if __name__ == "__main__":
     test_evolve_ts_learns_half_life()
     test_switching_recovers_gate()
     test_recurrence()
+    test_sympy_kernels_match_ew_signature()
+    test_sympy_kernel_algebra()
+    test_evolve_with_kernel_operators_learns_half_life()
     print("\nALL SYMREG TESTS PASSED")

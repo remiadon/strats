@@ -26,9 +26,12 @@ import polars as pl
 import sympy as sp
 from sklearn.utils import check_random_state
 
+import symkit.expression as skexpr
 import symkit.population as skpop
-from symkit.expression import complexity
+from symkit.expression import arity, complexity
 from symkit.operators import add2, div2, mul2, pdiv, sub2
+
+from . import kernels
 
 BASES = (add2, sub2, mul2, div2)
 EPS = 1e-3
@@ -46,15 +49,40 @@ def _add_in(population: set, element: sp.Expr) -> None:
         return
     if element.count(pdiv) > 2:
         return
+    if not kernels.is_valid(element):
+        return
     population.add(element)
 
 
+def _random_expr_grow(operators, symbols, size, random_state, p_float=0.2):
+    """
+    Replacement for ``symkit.expression.random_expr_grow``, which builds nodes with ``type(op)(expr, *symbols)``:
+    that turns ``x - y`` into an addition, and breaks operators that are templates (``EW(x, 13)`` would get a
+    symbol as half-life). Here the operator's placeholders are substituted instead.
+    """
+    expr = symbols[random_state.randint(len(symbols))]
+    ops = [o for o in operators if arity(o) < size]
+    while ops:
+        p = np.array([arity(o) ** 2 for o in ops], dtype=float)
+        op = ops[random_state.choice(len(ops), p=p / p.sum())]
+        ph = sorted(op.free_symbols, key=str)
+        expr = op.xreplace({ph[0]: expr, **{s: symbols[random_state.randint(len(symbols))] for s in ph[1:]}})
+        ops = [o for o in ops if arity(o) <= size - complexity(expr)]
+    return expr
+
+
 skpop.add_in = _add_in
+skexpr.random_expr_grow = _random_expr_grow
+skpop.random_expr_grow = _random_expr_grow
+skexpr.is_op = lambda expr: bool(expr.args)  # kernel parameters (numbers) are leaves, not operators
 
 
 # --------------------------------------------------------------------------------------------- sympy -> polars
 @lru_cache(maxsize=200_000)
 def to_polars(expr: sp.Expr) -> pl.Expr:
+    k = kernels.to_polars(expr, to_polars)
+    if k is not None:
+        return k
     if expr.is_Number:
         return pl.lit(float(expr))
     if expr.is_Symbol:
@@ -310,18 +338,66 @@ def complexity_ts(expr: sp.Expr) -> int:
     return complexity(expr) + len(leaves_of(expr))
 
 
-def _swap_leaf(expr: sp.Expr, old: sp.Symbol, new: sp.Symbol) -> sp.Expr:
-    return expr.xreplace({old: new})
+class LeafParams:
+    """Parameter-learning strategy for ``evolve_ts`` when kernels are atomic leaves (``src.ts_leaves``)."""
+
+    complexity = staticmethod(complexity_ts)
+
+    @staticmethod
+    def is_valid(expr):
+        return True
+
+    @staticmethod
+    def sites(expr):
+        from .ts_leaves import leaves_of
+
+        return leaves_of(expr)
+
+    @staticmethod
+    def variants(expr, leaf):
+        from .ts_leaves import neighbours
+
+        return [expr.xreplace({leaf: s}) for s in neighbours(leaf)]
+
+    @staticmethod
+    def mutate(expr, leaf, rs):
+        from .ts_leaves import mutate_param
+
+        return expr.xreplace({leaf: mutate_param(leaf, rs)})
+
+    @staticmethod
+    def new_terminals(expr):  # learnt leaves become terminals for later generations
+        from .ts_leaves import leaves_of
+
+        return leaves_of(expr)
+
+
+class SeriesFrame:
+    """
+    Time-ordered frame for expressions that contain time-series operators (``src.kernels``): expressions are
+    evaluated on the *whole* frame (EW / Lag need the past rows), then the requested rows are returned.
+    """
+
+    def __init__(self, frame: pl.DataFrame):
+        self.frame = frame
+
+    def ensure(self, names) -> None:
+        pass
+
+    def evaluate(self, exprs: list[sp.Expr], rows: np.ndarray) -> np.ndarray:
+        return evaluate(exprs, self.frame)[rows]
 
 
 def _evolve_ts_one(
-    lf: LeafFrame,
+    lf,
     rows: np.ndarray,
     y: np.ndarray,
     w: np.ndarray | None,
     base: np.ndarray | None,
     pool: list[sp.Symbol],
     seed_exprs: list[sp.Expr],
+    bases: tuple,
+    params,
     population_size: int,
     generations: int,
     max_complexity: int,
@@ -336,13 +412,11 @@ def _evolve_ts_one(
 ) -> pd.DataFrame:
     import warnings
 
-    from .ts_leaves import leaves_of, mutate_param, neighbours
-
     warnings.filterwarnings("ignore", message="cannot determine truth value")
     rs = check_random_state(seed)
     pool = list(pool)
     population = set(skpop.populate(
-        BASES, pool, random_state=rs, population_size=population_size,
+        list(bases), pool, random_state=rs, population_size=population_size,
         expression_size_bounds=init_size, p_float=p_float,
     )) | set(seed_exprs)
     cache: dict[sp.Expr, tuple[float, int]] = {}
@@ -352,7 +426,7 @@ def _evolve_ts_one(
         if new:
             r2, _, _ = fit_affine(lf.evaluate(new, rows), y, w, base)
             for e, r in zip(new, r2):
-                cache[e] = (float(r), complexity_ts(e))
+                cache[e] = (float(r), params.complexity(e))
 
     def fit(e) -> float:
         r2, c = cache[e]
@@ -362,25 +436,25 @@ def _evolve_ts_one(
         score(population)
         # memetic step: coordinate search on the kernel parameters of the best individuals
         top = sorted(population, key=fit, reverse=True)[:n_memetic]
-        variants = {e: [_swap_leaf(e, s, s2) for s in leaves_of(e) for s2 in neighbours(s)] for e in top}
+        variants = {e: [v for s in params.sites(e) for v in params.variants(e, s) if params.is_valid(v)] for e in top}
         score([v for vs in variants.values() for v in vs])
         for e, vs in variants.items():
             if vs:
                 best = max(vs, key=fit)
                 if fit(best) > fit(e):
                     population.add(best)
-                    pool.extend(s for s in leaves_of(best) if s not in pool)  # learnt parameters become terminals
+                    pool.extend(t for t in params.new_terminals(best) if t not in pool)
         fitness = pd.Series({e: fit(e) for e in population}, dtype=float)
         population = set(skpop.get_next_generation(
-            fitness, BASES, pool, rs, crossover_ratio, subtree_ratio, size=population_size, p_float=p_float,
+            fitness, list(bases), pool, rs, crossover_ratio, subtree_ratio, size=population_size, p_float=p_float,
         ))
         # parameter mutation on a share of the offspring
         mutated = set()
         for e in population:
-            ls = leaves_of(e)
-            if ls and rs.random_sample() < p_param:
-                s = ls[rs.randint(len(ls))]
-                mutated.add(_swap_leaf(e, s, mutate_param(s, rs)))
+            sites = params.sites(e)
+            if sites and rs.random_sample() < p_param:
+                m = params.mutate(e, sites[rs.randint(len(sites))], rs)
+                mutated.add(m if params.is_valid(m) else e)
             else:
                 mutated.add(e)
         population = mutated
@@ -392,7 +466,7 @@ def _evolve_ts_one(
 
 
 def evolve_ts(
-    lf: LeafFrame,
+    lf,
     rows: np.ndarray,
     y: np.ndarray,
     w: np.ndarray | None = None,
@@ -400,6 +474,8 @@ def evolve_ts(
     *,
     pool: list[sp.Symbol],
     seed_exprs: tuple[sp.Expr, ...] = (),
+    bases: tuple = BASES,
+    params=LeafParams,
     population_size: int = 600,
     generations: int = 25,
     max_complexity: int = 15,
@@ -414,20 +490,25 @@ def evolve_ts(
     n_jobs: int = 4,
 ) -> pd.DataFrame:
     """
-    symkit GP over arithmetic combinations of terminals and time-series leaves (``src.ts_leaves``), whose kernel
-    parameters (EW signature half-life, wavelet scale, vol window, lag) are learnt during the search.
+    symkit GP whose time-series kernel parameters are learnt during the search, by mutation and by a memetic
+    coordinate search on the ``n_memetic`` best individuals of every generation.
+
+    Two kernel representations, selected by ``params`` (and the matching frame ``lf`` and operators ``bases``):
+
+    - ``LeafParams`` + ``LeafFrame``: kernels are atomic terminals (``src.ts_leaves``), part of ``pool``;
+    - ``kernels.KernelParams`` + ``SeriesFrame``: kernels are sympy operators (``src.kernels``), part of ``bases``,
+      so they nest, simplify and share sub-expressions with the rest of the expression.
 
     Fitness: partial r2 of ``a + base @ c + b * f`` over ``base`` (see ``fit_affine``), on ``rows`` of ``lf``,
-    with optional sample weights ``w``. ``seed_exprs`` are injected in every seed's initial population.
-    Returns every distinct evaluated expression (merged over seeds) with its fitness and complexity.
+    with optional sample weights ``w``, minus ``parsimony`` x ``params.complexity``. ``seed_exprs`` are injected in
+    every seed's initial population. Returns every distinct evaluated expression (merged over seeds).
     """
     from joblib import Parallel, delayed
 
-    from .ts_leaves import leaves_of
-
     y = np.asarray(y, dtype=float)
-    lf.ensure({s.name for s in pool} | {s.name for e in seed_exprs for s in leaves_of(e)})  # warm cache before fork
+    lf.ensure({s.name for s in pool} | {t.name for e in seed_exprs for t in params.new_terminals(e)})
     kw = dict(
+        bases=tuple(bases), params=params,
         population_size=population_size, generations=generations, max_complexity=max_complexity,
         parsimony=parsimony, init_size=init_size, p_float=p_float, crossover_ratio=crossover_ratio,
         subtree_ratio=subtree_ratio, p_param=p_param, n_memetic=n_memetic,
