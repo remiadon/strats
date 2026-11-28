@@ -193,3 +193,115 @@ def lag_vol_features(
 def forward_log_return(panel: pl.DataFrame, horizon: int = 3, col: str = "gold") -> pl.Series:
     """Smoothed target: log(P[t+h]) - log(P[t]) on monthly *average* prices (sum of h monthly log-diffs)."""
     return panel.select((pl.col(col).log().shift(-horizon) - pl.col(col).log()).alias(f"{col}_fwd{horizon}")).to_series()
+
+
+# ============================================================================================ weekly, mixed frequency
+@daily_cache
+def fred_obs(series_id: str) -> pl.DataFrame:
+    """Raw FRED observations (daily / weekly series), no aggregation."""
+    raw = _get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}")
+    return (
+        pl.read_csv(raw, try_parse_dates=True, null_values=[".", ""])
+        .select(pl.col("observation_date").alias("date"), pl.col(series_id).cast(pl.Float64))
+        .drop_nulls()
+        .sort("date")
+    )
+
+
+def _friday(date: pl.Expr, delay_days: int = 0) -> pl.Expr:
+    """Friday closing the week in which an observation dated ``date`` becomes known (``delay_days`` after it)."""
+    d = date + pl.duration(days=delay_days)
+    return d + pl.duration(days=(12 - d.dt.weekday()) % 7)
+
+
+def _weekly_last(df: pl.DataFrame, col: str, delay_days: int = 0) -> pl.DataFrame:
+    return df.group_by(_friday(pl.col("date"), delay_days).alias("date")).agg(pl.col(col).sort_by("date").last()).sort("date")
+
+
+# daily / weekly FRED series -> (weekly column, delay in days between the observation date and its release)
+WEEKLY_FRED = {
+    "DTB3": ("tb3", 0), "DGS10": ("gs10", 0), "BAA10Y": ("credit", 0), "DCOILWTICO": ("oil_px", 0),
+    "NASDAQCOM": ("nasdaq_px", 0), "DEXUSUK": ("usduk", 0), "DEXJPUS": ("jpyusd", 0), "DEXSZUS": ("chfusd", 0),
+    "DEXCAUS": ("cadusd", 0),
+    "NFCI": ("nfci", 5),   # week ending Friday, released the following Wednesday
+    "ICSA": ("icsa", 5),   # week ending Saturday, released the following Thursday
+}
+# monthly series -> months between the end of the reference month and the start of the month it is known in
+MONTHLY_RELEASE_LAG = {"gold": 0, "M2SL": 1, "CPIAUCSL": 1, "INDPRO": 1, "UNRATE": 1, "epu": 1, "gpr": 1}
+
+PATH_CHANNELS = ["gold", "nasdaq", "oil", "usd", "m2", "cpi", "indpro", "claims"]
+STATIONARY_CHANNELS = ["tb3", "gs10", "term", "credit", "nfci", "cpi_yoy", "real3m", "unrate", "epu", "gpr", "mcap_gdp"]
+
+
+def weekly_panel(start: dt.date = dt.date(1986, 1, 3)) -> pl.DataFrame:
+    """
+    Friday grid. Daily market series: last observation of the week. Weekly series (NFCI, claims): shifted to the
+    Friday after their release. Monthly series (gold average, macro): as-of joined from the first day of the month in
+    which they are known, so the gold average of month m only shows up from the first Friday of m+1.
+
+    Columns: ``date``, ``PATH_CHANNELS`` (log levels, to be used through increment kernels only),
+    ``STATIONARY_CHANNELS`` and ``mom`` (log gold change over the last 26 weeks, the momentum base regressor).
+    """
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        daily = dict(zip(WEEKLY_FRED, pool.map(fred_obs, WEEKLY_FRED)))
+        monthly_fred = dict(zip(["M2SL", "CPIAUCSL", "INDPRO", "UNRATE", "GDP"],
+                                pool.map(fred, ["M2SL", "CPIAUCSL", "INDPRO", "UNRATE", "GDP"])))
+    end = max(d["date"].max() for d in daily.values())
+    grid = pl.DataFrame({"date": pl.date_range(start, end, "1w", eager=True)})
+    out = grid
+    for sid, (name, delay) in WEEKLY_FRED.items():
+        out = out.join(_weekly_last(daily[sid].rename({sid: name}), name, delay), on="date", how="left")
+    out = out.with_columns(pl.exclude("date").forward_fill(limit=8))
+
+    # monthly: values, then known-from dates
+    m = (
+        gold().join(epu(), on="date", how="full", coalesce=True).join(gpr(), on="date", how="full", coalesce=True)
+    )
+    for sid in ["M2SL", "CPIAUCSL", "INDPRO", "UNRATE"]:
+        m = m.join(monthly_fred[sid], on="date", how="full", coalesce=True)
+    m = m.sort("date").with_columns(pl.exclude("date").forward_fill(limit=1))
+    m = m.with_columns(cpi_yoy=100 * (pl.col("CPIAUCSL").log() - pl.col("CPIAUCSL").log().shift(12)))
+    lags = {**MONTHLY_RELEASE_LAG, "cpi_yoy": MONTHLY_RELEASE_LAG["CPIAUCSL"]}
+    for col, lag in lags.items():
+        s = m.select(pl.col("date").dt.offset_by(f"{1 + lag}mo").alias("known"), pl.col(col)).drop_nulls().sort("known")
+        out = out.sort("date").join_asof(s, left_on="date", right_on="known", strategy="backward").drop("known")
+    gdp = monthly_fred["GDP"].select(pl.col("date").dt.offset_by("4mo").alias("known"), pl.col("GDP").log().alias("log_gdp"))
+    out = out.join_asof(gdp.sort("known"), left_on="date", right_on="known", strategy="backward").drop("known")
+
+    usd = (-pl.col("usduk").log() + pl.col("jpyusd").log() + pl.col("chfusd").log() + pl.col("cadusd").log()) / 4
+    return out.select(
+        "date",
+        gold=pl.col("gold").log(),
+        nasdaq=pl.col("nasdaq_px").log(),
+        oil=pl.col("oil_px").clip(lower_bound=1.0).log(),
+        usd=usd,
+        m2=pl.col("M2SL").log(),
+        cpi=pl.col("CPIAUCSL").log(),
+        indpro=pl.col("INDPRO").log(),
+        claims=pl.col("icsa").log(),
+        tb3=pl.col("tb3"),
+        gs10=pl.col("gs10"),
+        term=pl.col("gs10") - pl.col("tb3"),
+        credit=pl.col("credit"),
+        nfci=pl.col("nfci"),
+        cpi_yoy=pl.col("cpi_yoy"),
+        real3m=pl.col("tb3") - pl.col("cpi_yoy"),
+        unrate=pl.col("UNRATE"),
+        epu=pl.col("epu").log(),
+        gpr=pl.col("gpr").log(),
+        mcap_gdp=pl.col("nasdaq_px").log() - pl.col("log_gdp"),
+        mom=pl.col("gold").log() - pl.col("gold").log().shift(26),
+    )
+
+
+def month_end_rows(weekly: pl.DataFrame, horizon: int) -> pl.DataFrame:
+    """
+    One row per month: the last Friday on or before month end (``row`` indexes ``weekly``), with the target
+    ``y = log G[m+H] - log G[m]`` on monthly average gold. At that Friday the average of month m is not known yet
+    (gold in ``weekly`` lags by one month), so features never see any part of the target window.
+    """
+    g = gold().select(pl.col("date").alias("month"), pl.col("gold").log().alias("lg")).sort("month")
+    y = g.select("month", y=pl.col("lg").shift(-horizon) - pl.col("lg"))
+    w = weekly.select("date").with_row_index("row").with_columns(month=pl.col("date").dt.truncate("1mo"))
+    me = w.group_by("month").agg(pl.col("date").max(), pl.col("row").max()).sort("month")
+    return me.join(y, on="month", how="left")

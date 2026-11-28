@@ -81,9 +81,93 @@ def test_ms_filter_is_causal():
     print("ms_filtered_prob OK")
 
 
+# ------------------------------------------------------------------------------------------- time-series leaves
+def _ts_frame(n=600, seed=4):
+    rng = np.random.default_rng(seed)
+    return pl.DataFrame({
+        "x": np.cumsum(rng.normal(size=n)), "u": np.cumsum(rng.normal(size=n)),
+        "z": rng.normal(size=n).cumsum() * 0.05 + np.sin(np.arange(n) / 25),
+    })
+
+
+def test_leaves_match_definitions():
+    from . import ts_leaves as tl
+
+    df = _ts_frame()
+    x = df["x"].to_numpy()
+    dx = np.r_[0.0, np.diff(x)]
+    lam = 0.5 ** (1 / 13)
+    z = np.zeros_like(x)
+    for t in range(1, len(x)):
+        z[t] = lam * z[t - 1] + dx[t]
+    got = df.select(tl.to_polars("ews1__x__13")).to_series().to_numpy()
+    np.testing.assert_allclose(got, z, atol=1e-9)
+    haar = df.select(tl.to_polars("haar__x__4")).to_series().to_numpy()
+    np.testing.assert_allclose(haar[20], x[17:21].mean() - x[13:17].mean())
+    vol = df.select(tl.to_polars("vol__x__8")).to_series().to_numpy()
+    np.testing.assert_allclose(vol[30], np.std(np.diff(x)[22:30], ddof=1))
+    s = tl.leaf("ews1", ("x",), 13.0)
+    assert tl.parse(s) == ("ews1", ("x",), 13.0) and all(tl.is_leaf(v) for v in tl.neighbours(s))
+    print("ts leaves OK")
+
+
+def test_fit_affine_partial_r2():
+    rng = np.random.default_rng(5)
+    base, f = rng.normal(size=400), rng.normal(size=400)
+    y = 1.0 + 2.0 * base + 3.0 * f + 0.1 * rng.normal(size=400)
+    r2, b, beta = sr.fit_affine(np.c_[f, base], y, base=base[:, None])
+    assert abs(b[0] - 3) < 0.02 and np.allclose(beta[:, 0], [1, 2], atol=0.02), (b, beta)
+    assert r2[0] > 0.99 and r2[1] == 0.0  # the base itself adds nothing over the base
+    print("fit_affine OK")
+
+
+def test_evolve_ts_learns_half_life():
+    """Pool only has half-lives 4, 13, 52: the memetic search has to find ~20."""
+    from . import ts_leaves as tl
+
+    df = _ts_frame()
+    lf = sr.LeafFrame(df, np.ones(df.height, bool))
+    target = sp.Symbol("ews1__x__20")
+    rows = np.arange(100, df.height)
+    y = lf.evaluate([target], rows)[:, 0] + 0.002 * np.random.default_rng(6).normal(size=len(rows))
+    pool = [tl.leaf("ews1", (c,), h) for c in "xu" for h in (4, 13, 52)] + [sp.Symbol("z")]
+    hof = sr.evolve_ts(lf, rows, y, pool=pool, population_size=150, generations=12, seeds=(0, 1), n_jobs=2)
+    best = hof.iloc[0]
+    hl = [tl.parse(s)[2] for s in tl.leaves_of(best.expr)]
+    assert best.r2 > 0.999 and any(abs(h - 20) / 20 < 0.15 for h in hl), (best.expr, best.r2)
+    print(f"evolve_ts OK      : {best.expr} (r2={best.r2:.5f})")
+
+
+def test_switching_recovers_gate():
+    from . import ts_leaves as tl
+    from .switching import fit_switching
+
+    rng = np.random.default_rng(7)
+    n = 500
+    df = pl.DataFrame({"a": rng.uniform(1, 2, n), "b": rng.uniform(1, 2, n), "g": rng.uniform(1, 2, n),
+                       "c": rng.uniform(1, 2, n)})
+    on = df["g"].to_numpy() > 1.4
+    y = np.where(on, 2 * df["a"].to_numpy(), -2 * df["b"].to_numpy()) + 0.05 * rng.normal(size=n)
+    lf = sr.LeafFrame(df, np.ones(n, bool))
+    pool = [sp.Symbol(c) for c in "abgc"]
+    tr, va = np.arange(0, 350), np.arange(350, n)
+    gp = dict(population_size=100, generations=8, seeds=(0, 1), n_jobs=2)
+    model, hist = fit_switching(lf, tr, y[tr], None, va, y[va], None, pool, gp, n_iter=2, log=lambda *_: None)
+    assert model.gate.free_symbols == {sp.Symbol("g")}, model.gate
+    assert hist[-1]["val_r2"] > 0.95 or max(h["val_r2"] for h in hist) > 0.95, hist
+    pw = model.sympy(base_names=(), digits=15)
+    pred = sr.evaluate([pw], df[350:])[:, 0]
+    np.testing.assert_allclose(pred, model.predict(lf, va, None), rtol=1e-6)
+    print(f"switching OK      : {pw}")
+
+
 if __name__ == "__main__":
     test_to_polars_matches_sympy()
     test_linear_scaling()
     test_evolve_recovers_planted_formula()
     test_ms_filter_is_causal()
+    test_leaves_match_definitions()
+    test_fit_affine_partial_r2()
+    test_evolve_ts_learns_half_life()
+    test_switching_recovers_gate()
     print("\nALL SYMREG TESTS PASSED")

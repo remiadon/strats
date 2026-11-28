@@ -72,6 +72,15 @@ def to_polars(expr: sp.Expr) -> pl.Expr:
         if n >= 0:
             return b.pow(n)
         return pl.when(b.abs() > EPS).then(b.pow(n)).otherwise(pl.lit(1.0))
+    if isinstance(expr, sp.Piecewise):  # regime switches: Piecewise((f1, g > tau), (f2, True))
+        out = None
+        for value, cond in reversed(expr.args):
+            v = to_polars(value)
+            out = v if cond == sp.true else pl.when(to_polars(cond)).then(v).otherwise(out)
+        return out
+    if isinstance(expr, sp.core.relational.Relational):
+        lhs, rhs = to_polars(expr.lhs), to_polars(expr.rhs)
+        return {">": lhs > rhs, ">=": lhs >= rhs, "<": lhs < rhs, "<=": lhs <= rhs}[expr.rel_op]
     raise NotImplementedError(f"no polars translation for {type(expr).__name__}: {expr}")
 
 
@@ -88,30 +97,48 @@ def evaluate(exprs: list[sp.Expr], X: pl.DataFrame, batch: int = 400) -> np.ndar
     return P
 
 
+def fit_affine(P: np.ndarray, y: np.ndarray, w: np.ndarray | None = None, base: np.ndarray | None = None):
+    """
+    For every column ``f`` of ``P``, weighted least squares of ``y`` on ``[1, base, f]``.
+
+    ``base`` (n x q) holds fixed regressors every expression is fitted *on top of* (e.g. gold momentum).
+    By Frisch-Waugh, the fitness returned is the partial r2 of ``f`` given ``[1, base]``: the squared correlation
+    between the residuals of ``y`` and of ``f`` on the base. An expression only scores if it adds to the base.
+
+    Returns ``(r2, b, beta)``: partial r2 and slope on ``f`` (k,), and ``beta`` ((q+1) x k) the intercept and base
+    coefficients, so that ``yhat = [1, base] @ beta[:, j] + b[j] * f_j``. Invalid (nan) or constant columns get 0.
+    """
+    n, k = P.shape
+    w = np.ones(n) if w is None else np.asarray(w, dtype=float)
+    w = w / w.sum()
+    B = np.ones((n, 1)) if base is None else np.c_[np.ones(n), np.asarray(base, dtype=float).reshape(n, -1)]
+    bad = np.isnan(P).any(axis=0)
+    Pz = np.where(np.isnan(P), 0.0, P)
+    BW = B * w[:, None]
+    G = np.linalg.pinv(B.T @ BW)
+    cy = G @ (BW.T @ y)
+    cP = G @ (BW.T @ Pz)
+    yr = y - B @ cy
+    Pr = Pz - B @ cP
+    cov = w @ (Pr * yr[:, None])
+    varf = w @ (Pr ** 2)
+    vary = w @ yr ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ok = (varf > 1e-12 * max(vary, 1e-300)) & ~bad
+        b = np.where(ok, cov / varf, 0.0)
+        r2 = np.where(ok, cov ** 2 / (varf * vary), 0.0)
+    beta = cy[:, None] - cP * b[None, :]
+    return r2, b, beta
+
+
 def linear_scaling(P: np.ndarray, y: np.ndarray, w: np.ndarray | None = None):
     """
     Best weighted affine fit of each column of ``P`` to ``y``.
 
     Returns ``(r2, a, b)`` arrays; ``r2`` is the weighted squared correlation (0 for constant / invalid columns).
     """
-    n, k = P.shape
-    w = np.ones(n) if w is None else np.asarray(w, dtype=float)
-    w = w / w.sum()
-    bad = np.isnan(P).any(axis=0)
-    Pz = np.where(np.isnan(P), 0.0, P)
-    my = w @ y
-    mf = w @ Pz
-    dy = y - my
-    df = Pz - mf
-    cov = w @ (df * dy[:, None])
-    varf = w @ (df ** 2)
-    vary = w @ dy ** 2
-    with np.errstate(divide="ignore", invalid="ignore"):
-        b = np.where(varf > 1e-12, cov / varf, 0.0)
-        r2 = np.where(varf > 1e-12, cov ** 2 / (varf * vary), 0.0)
-    a = my - b * mf
-    r2[bad] = 0.0
-    return r2, a, b
+    r2, b, beta = fit_affine(P, y, w)
+    return r2, beta[0], b
 
 
 # --------------------------------------------------------------------------------------------- scaling
@@ -226,6 +253,188 @@ def evolve(
         crossover_ratio=crossover_ratio, subtree_ratio=subtree_ratio,
     )
     runs = Parallel(n_jobs=min(n_jobs, len(seeds)))(delayed(_evolve_one)(X, y, w, seed=s, **kw) for s in seeds)
+    hof = pd.concat(runs, ignore_index=True)
+    return hof.sort_values("r2", ascending=False).drop_duplicates("expr").reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------------------------- time-series leaves
+class LeafFrame:
+    """
+    An ordered (e.g. weekly) frame of channels plus a cache of time-series leaves (see ``src.ts_leaves``).
+
+    Leaves are computed once on the *whole* ordered frame (kernels are causal), then min-max scaled to [1, 2] using
+    only the rows flagged by ``norm_mask`` (the training window), so additive combinations of leaves stay unit-free
+    and denominators stay away from zero, like plain features under ``MinMax``.
+    Expressions are then evaluated row-wise on any subset of rows (e.g. month-ends): mixed frequencies come for free.
+    """
+
+    def __init__(self, frame: pl.DataFrame, norm_mask: np.ndarray):
+        self.frame = frame
+        self.norm_mask = np.asarray(norm_mask, dtype=bool)
+        self.cache: dict[str, np.ndarray] = {}
+
+    def ensure(self, names) -> None:
+        from .ts_leaves import is_leaf, to_polars as leaf_polars
+
+        missing = sorted({n for n in names if n not in self.cache and n not in self.frame.columns})
+        if not missing:
+            return
+        bad = [n for n in missing if not is_leaf(sp.Symbol(n))]
+        if bad:
+            raise KeyError(f"unknown columns / leaves: {bad[:5]}")
+        vals = self.frame.select([leaf_polars(n).cast(pl.Float64).alias(n) for n in missing]).to_numpy()
+        ref = vals[self.norm_mask]
+        with np.errstate(all="ignore"):
+            lo, hi = np.nanmin(ref, axis=0), np.nanmax(ref, axis=0)
+        span = np.where(np.isfinite(hi - lo) & (hi - lo > 1e-12), hi - lo, 1.0)
+        vals = (vals - lo) / span + 1.0
+        for j, n in enumerate(missing):
+            self.cache[n] = vals[:, j]
+
+    def column(self, name: str) -> np.ndarray:
+        if name in self.cache:
+            return self.cache[name]
+        return self.frame[name].to_numpy()
+
+    def evaluate(self, exprs: list[sp.Expr], rows: np.ndarray) -> np.ndarray:
+        names = sorted({s.name for e in exprs for s in e.free_symbols})
+        self.ensure(names)
+        df = pl.DataFrame({n: self.column(n)[rows] for n in names}) if names else pl.DataFrame({"_": np.zeros(len(rows))})
+        return evaluate(exprs, df)
+
+
+def complexity_ts(expr: sp.Expr) -> int:
+    """symkit complexity, where a kernel leaf costs 2 (kernel + its parameter) instead of 1."""
+    from .ts_leaves import leaves_of
+
+    return complexity(expr) + len(leaves_of(expr))
+
+
+def _swap_leaf(expr: sp.Expr, old: sp.Symbol, new: sp.Symbol) -> sp.Expr:
+    return expr.xreplace({old: new})
+
+
+def _evolve_ts_one(
+    lf: LeafFrame,
+    rows: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray | None,
+    base: np.ndarray | None,
+    pool: list[sp.Symbol],
+    seed_exprs: list[sp.Expr],
+    population_size: int,
+    generations: int,
+    max_complexity: int,
+    parsimony: float,
+    init_size: tuple[int, int],
+    p_float: float,
+    crossover_ratio: float,
+    subtree_ratio: float,
+    p_param: float,
+    n_memetic: int,
+    seed: int,
+) -> pd.DataFrame:
+    import warnings
+
+    from .ts_leaves import leaves_of, mutate_param, neighbours
+
+    warnings.filterwarnings("ignore", message="cannot determine truth value")
+    rs = check_random_state(seed)
+    pool = list(pool)
+    population = set(skpop.populate(
+        BASES, pool, random_state=rs, population_size=population_size,
+        expression_size_bounds=init_size, p_float=p_float,
+    )) | set(seed_exprs)
+    cache: dict[sp.Expr, tuple[float, int]] = {}
+
+    def score(exprs) -> None:
+        new = [e for e in exprs if e not in cache]
+        if new:
+            r2, _, _ = fit_affine(lf.evaluate(new, rows), y, w, base)
+            for e, r in zip(new, r2):
+                cache[e] = (float(r), complexity_ts(e))
+
+    def fit(e) -> float:
+        r2, c = cache[e]
+        return r2 - parsimony * c if c <= max_complexity else -np.inf
+
+    for _ in range(generations):
+        score(population)
+        # memetic step: coordinate search on the kernel parameters of the best individuals
+        top = sorted(population, key=fit, reverse=True)[:n_memetic]
+        variants = {e: [_swap_leaf(e, s, s2) for s in leaves_of(e) for s2 in neighbours(s)] for e in top}
+        score([v for vs in variants.values() for v in vs])
+        for e, vs in variants.items():
+            if vs:
+                best = max(vs, key=fit)
+                if fit(best) > fit(e):
+                    population.add(best)
+                    pool.extend(s for s in leaves_of(best) if s not in pool)  # learnt parameters become terminals
+        fitness = pd.Series({e: fit(e) for e in population}, dtype=float)
+        population = set(skpop.get_next_generation(
+            fitness, BASES, pool, rs, crossover_ratio, subtree_ratio, size=population_size, p_float=p_float,
+        ))
+        # parameter mutation on a share of the offspring
+        mutated = set()
+        for e in population:
+            ls = leaves_of(e)
+            if ls and rs.random_sample() < p_param:
+                s = ls[rs.randint(len(ls))]
+                mutated.add(_swap_leaf(e, s, mutate_param(s, rs)))
+            else:
+                mutated.add(e)
+        population = mutated
+    score(population)
+    return pd.DataFrame(
+        [(e, r, c) for e, (r, c) in cache.items() if c <= max_complexity],
+        columns=["expr", "r2", "complexity"],
+    )
+
+
+def evolve_ts(
+    lf: LeafFrame,
+    rows: np.ndarray,
+    y: np.ndarray,
+    w: np.ndarray | None = None,
+    base: np.ndarray | None = None,
+    *,
+    pool: list[sp.Symbol],
+    seed_exprs: tuple[sp.Expr, ...] = (),
+    population_size: int = 600,
+    generations: int = 25,
+    max_complexity: int = 15,
+    parsimony: float = 1e-3,
+    init_size: tuple[int, int] = (2, 7),
+    p_float: float = 0.05,
+    crossover_ratio: float = 0.4,
+    subtree_ratio: float = 0.3,
+    p_param: float = 0.15,
+    n_memetic: int = 8,
+    seeds: tuple[int, ...] = (0, 1, 2, 3),
+    n_jobs: int = 4,
+) -> pd.DataFrame:
+    """
+    symkit GP over arithmetic combinations of terminals and time-series leaves (``src.ts_leaves``), whose kernel
+    parameters (EW signature half-life, wavelet scale, vol window, lag) are learnt during the search.
+
+    Fitness: partial r2 of ``a + base @ c + b * f`` over ``base`` (see ``fit_affine``), on ``rows`` of ``lf``,
+    with optional sample weights ``w``. ``seed_exprs`` are injected in every seed's initial population.
+    Returns every distinct evaluated expression (merged over seeds) with its fitness and complexity.
+    """
+    from joblib import Parallel, delayed
+
+    from .ts_leaves import leaves_of
+
+    y = np.asarray(y, dtype=float)
+    lf.ensure({s.name for s in pool} | {s.name for e in seed_exprs for s in leaves_of(e)})  # warm cache before fork
+    kw = dict(
+        population_size=population_size, generations=generations, max_complexity=max_complexity,
+        parsimony=parsimony, init_size=init_size, p_float=p_float, crossover_ratio=crossover_ratio,
+        subtree_ratio=subtree_ratio, p_param=p_param, n_memetic=n_memetic,
+    )
+    runs = Parallel(n_jobs=min(n_jobs, len(seeds)))(
+        delayed(_evolve_ts_one)(lf, rows, y, w, base, pool, list(seed_exprs), seed=s, **kw) for s in seeds
+    )
     hof = pd.concat(runs, ignore_index=True)
     return hof.sort_values("r2", ascending=False).drop_duplicates("expr").reset_index(drop=True)
 
