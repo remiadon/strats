@@ -8,6 +8,8 @@ SR does keep coming back to a few inputs (CPI volatility, geopolitical risk), bu
 survive from one 5-year block to the next. The regime diagnostics below explain why, and point to what regime
 identification would need to deliver.
 
+> **Conclusions across the three rounds: `../gold_symreg_conclusions.md`.**
+>
 > **Round 2** (`../gold_symreg_weekly/README.md`) adds weekly mixed-frequency inputs, EW-signature and wavelet
 > kernels with learned parameters, gold momentum as a base regressor, and a symbolic switching regression
 > (`Piecewise` with a learned gate) fitted by EM.
