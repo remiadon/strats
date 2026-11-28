@@ -3,9 +3,10 @@
 Can a short `+ - * /` formula over lagged macro indicators forecast the (smoothed) change in the gold price?
 
 **Short answer: not robustly at 3 to 6 months.** In a 2001–2026 walk-forward, no symbolic-regression variant beats the
-historical-mean forecast out of sample, and neither does anything else tried here. SR does keep coming back to a few
-inputs (CPI volatility, geopolitical risk), but the fitted relationships do not survive from one 5-year block to the
-next. The regime diagnostics below explain why, and point to what regime identification would need to deliver.
+historical-mean forecast out of sample. The only thing that does is gold's own 6-month momentum, and only just (+3.4%).
+SR does keep coming back to a few inputs (CPI volatility, geopolitical risk), but the fitted relationships do not
+survive from one 5-year block to the next. The regime diagnostics below explain why, and point to what regime
+identification would need to deliver.
 
 ## Setup
 
@@ -58,7 +59,31 @@ What the selected expressions show:
 
 ## Results, H = 6 months (`h6/`)
 
-_Pending: the 6-month run is in progress, see `h6/results.md` once it is generated._
+Pooled out-of-sample metrics, 2001-01 to 2026-04 (304 months). Always-long earns 0.11 on the `signed_ret_ann` scale
+and is right 70% of the time.
+
+| model           |   R2_oos_vs_mean |   R2_oos_vs_zero |     IC |   hit_rate |   signed_ret_ann |
+|:----------------|-----------------:|-----------------:|-------:|-----------:|-----------------:|
+| momentum        |            0.034 |            0.077 | -0.098 |      0.546 |            0.048 |
+| hist_mean       |            0     |            0.044 | -0.214 |      0.556 |            0.047 |
+| ridge           |           -0.011 |            0.033 | -0.046 |      0.549 |            0.043 |
+| zero            |           -0.046 |            0     |  0     |    nan     |            0     |
+| sr_robust_vol   |           -0.102 |           -0.053 |  0.006 |      0.507 |            0.031 |
+| sr_experts_vol  |           -0.139 |           -0.088 | -0.077 |      0.562 |            0.052 |
+| sr_top5         |           -0.355 |           -0.295 |  0.169 |      0.52  |            0.022 |
+| sr_experts_infl |           -0.374 |           -0.313 |  0.118 |      0.53  |            0.028 |
+| sr_robust_infl  |           -0.467 |           -0.402 |  0.089 |      0.493 |            0.011 |
+| sr_global       |           -0.495 |           -0.429 |  0.103 |      0.507 |            0.008 |
+
+- CPI volatility (`cpi_vol3` or `cpi_vol6`, alone or times GPR) is again in the selected global expression in
+  4 of 5 blocks.
+- Plain validation selection fails badly in two blocks: 2001 (−1.09) and 2021 (−0.83, with a complexity-15
+  expression). There, **worst-regime selection (`sr_robust_vol`) is clearly better: −0.22 and −0.04.** Pooled, it
+  scores −10% against −50% for `sr_global`. This is the one result here in favour of the invariance idea, even though
+  it is still below the mean forecast.
+- Gold's own 6-month momentum is positive in 4 of 5 blocks, but small.
+
+Details are in `h6/results.md`, `h6/equations.csv` and `h6/oos.png`.
 
 ## Regimes: what was tried, and what the data says
 
@@ -110,9 +135,10 @@ chase noise.
    The regimes are then defined as "where a different equation fits", which is what SR needs. To stay out of the
    noise found above, it needs strong priors: 2 regimes, high persistence (fixed or tightly bounded transition
    probabilities), and a minimum effective sample per regime.
-2. **Use invariance in the fitness, not just in selection.** Score each candidate by its worst R² across
-   environments (regimes, or simply 5-year blocks of the training window), or penalise disagreement in the per-block
-   linear-scaling slope `b`. This is the invariant-causal-prediction idea: keep equations that hold in every regime.
+2. **Use invariance in the fitness, not just in selection.** At 6 months, worst-regime selection already beat
+   pooled selection (−10% vs −50%); pushing the same criterion into the search itself is the natural next step.
+   Score each candidate by its worst R² across environments (regimes, or simply 5-year blocks of the training
+   window), or penalise disagreement in the per-block linear-scaling slope `b`. This is the invariant-causal-prediction idea: keep equations that hold in every regime.
    With linear scaling, computing per-block `b` costs one extra matrix product per generation.
 3. **Get more independent information per regime.** About 160 independent 3-month observations since 1986, spread
    over 153 candidate terminals, is the binding constraint, and splitting by regime halves it. Options are a
