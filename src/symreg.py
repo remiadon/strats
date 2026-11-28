@@ -71,9 +71,51 @@ def _random_expr_grow(operators, symbols, size, random_state, p_float=0.2):
     return expr
 
 
+def _random_expr_full(operators, symbols, size, random_state, p_float=0.2):
+    """``symkit.expression.random_expr_full`` with placeholders substituted by ``xreplace`` and operators drawn
+    from a list (upstream draws from a ``set``, whose order changes with the process hash seed)."""
+    ops = [o for o in dict.fromkeys(operators) if arity(o) < size]
+    if size <= 1 or not ops:
+        if random_state.random_sample() < p_float:
+            return sp.Float(random_state.random_sample())
+        return symbols[random_state.randint(len(symbols))]
+    op = ops[random_state.randint(len(ops))]
+    placeholders = sorted(op.free_symbols, key=str)
+    d, rem = divmod(size - 1, arity(op))
+    subs = {}
+    for ph in placeholders:
+        subs[ph] = _random_expr_full(ops, symbols, d + rem if ph == placeholders[-1] else d, random_state, p_float)
+    return op.xreplace(subs)
+
+
+def _subtree_mutation(expr, functions, symbols, random_state, p_float=0.2):
+    """``symkit.expression.subtree_mutation`` with ``xreplace`` instead of ``subs`` (see ``_crossover``)."""
+    if not expr or not expr.args:
+        return symbols[random_state.randint(len(symbols))]
+    to_replace = expr.args[random_state.randint(len(expr.args))]
+    size = complexity(to_replace)
+    meth = _random_expr_full if random_state.randint(2) else _random_expr_grow
+    return expr.xreplace({to_replace: meth(functions, symbols, size=size, random_state=random_state, p_float=p_float)})
+
+
+def _crossover(donor, receiver, random_state):
+    """
+    ``symkit.expression.crossover`` with ``xreplace`` (exact structural replacement) instead of ``subs``.
+    sympy's ``Mul._eval_subs`` re-applies a substitution to its own result when a product has a denominator; once
+    kernel rules (EW linearity) turn that result into a sum, a donor subtree containing the replaced subtree makes
+    ``subs`` recurse forever.
+    """
+    to_replace = skexpr.get_subtree(receiver, start=1, random_state=random_state)
+    replace = skexpr.get_subtree(donor, start=0, random_state=random_state)
+    return receiver.xreplace({to_replace: replace})
+
+
 skpop.add_in = _add_in
-skexpr.random_expr_grow = _random_expr_grow
-skpop.random_expr_grow = _random_expr_grow
+for _mod in (skexpr, skpop):
+    _mod.random_expr_grow = _random_expr_grow
+    _mod.random_expr_full = _random_expr_full
+    _mod.subtree_mutation = _subtree_mutation
+    _mod.crossover = _crossover
 skexpr.is_op = lambda expr: bool(expr.args)  # kernel parameters (numbers) are leaves, not operators
 
 
