@@ -1,0 +1,4 @@
+iteration,gate,tau,expert_1,expert_2,share_regime_1,switched,val_r2,fold
+0,real3m*term*(credit - real3m),-0.3408231148604188,"EW(r_cpi, 39.0) + EW(r_indpro, 52.6)","d_nfci + EW(r_gold, 10.6)*EW(r_m2, 5.32) + EW(r_m2, 14.1)",0.4305555555555556,0.28703703703703703,-0.3733791954855852,2011-01-01
+1,"d_nfci + EW(real3m, 9.2) + Lag(r_nasdaq, 4)",19.3168888886368,"Lag(EW(pdiv(epu, tb3), 5.47), 6)","d_term + r_usd + Lag(r_gold, 4) + Lag(EW(d_real3m, 3.99), 15)",0.6527777777777778,0.8703703703703703,-0.01549814634131308,2011-01-01
+2,"term + EW(real3m, 11.2) + pdiv(EW(real3m, 12.0), credit)",50.08606526380941,"(EW(r_gold, 10.6) + Lag(EW(r_gold, 10.6), 4))*EW(pdiv(Lag(EW(r_gold, 10.6), 8), r_indpro), 18.3)","d_term - EW(tb3, 9.0) + EW(d_credit*r_claims, 4.88)",0.4861111111111111,0.16666666666666666,-0.3201247767569495,2011-01-01
