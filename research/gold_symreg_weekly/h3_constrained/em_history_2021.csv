@@ -1,0 +1,4 @@
+iteration,gate,tau,expert_1,expert_2,share_regime_1,switched,val_r2,fold
+0,ews2__gold__nasdaq__16.9 - haar__cpi_yoy__3,0.03933190861544701,-ews2__gold__real3m__13*gpr*haar__nfci__8*vol__cpi_yoy__44,-haar__credit__4*vol__cpi_yoy__10 + vol__unrate__13,0.44970414201183434,0.14792899408284024,-0.043830191117260275,2021-01-01
+1,ews2__gold__nasdaq__18.1,1.6076898718075043,ews1__unrate__63.3 + ews2__tb3__gold__49 + haar__nfci__8,"-haar__credit__4*pdiv(vol__cpi_yoy__9, vol__unrate__16)",0.3757396449704142,0.14497041420118342,-0.5394409641881523,2021-01-01
+2,ews2__gold__nasdaq__17.3,1.5996127833880884,gpr*haar__nfci__8*vol__real3m__46,-lag__gpr__4 - vol__cpi_yoy__9 + vol__unrate__13,0.3757396449704142,0.005917159763313609,-0.03003858373370183,2021-01-01

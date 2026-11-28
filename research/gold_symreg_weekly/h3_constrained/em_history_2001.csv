@@ -1,0 +1,4 @@
+iteration,gate,tau,expert_1,expert_2,share_regime_1,switched,val_r2,fold
+0,haar__usd__14,1.4424044646305345,haar__cpi__17 + haar__credit__4 - lag__gs10__1,ews1__m2__52 - haar__claims__13*haar__indpro__11,0.4897959183673469,0.061224489795918366,-1.318815047973903,2001-01-01
+1,haar__usd__15,1.454251236524973,ews1__gold__92 + ews2__usd__gold__39.9 + haar__usd__11,ews1__usd__13*lag__cpi_yoy__26*vol__tb3__10,0.46938775510204084,0.02040816326530612,-2.4700299516198756,2001-01-01
+2,haar__usd__17,1.420965560577988,ews1__gs10__99.2 - vol__cpi__24 + vol__gold__23,ews1__usd__2.1*lag__cpi_yoy__26*vol__tb3__10,0.5204081632653061,0.09183673469387756,-0.8018480995873791,2001-01-01
