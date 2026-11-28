@@ -53,6 +53,8 @@ parser.add_argument("--em-iterations", type=int, default=3)
 parser.add_argument("--em-max-complexity", type=int, default=12)
 parser.add_argument("--gate-max-complexity", type=int, default=9)
 parser.add_argument("--expert-parsimony", type=float, default=4e-3)
+parser.add_argument("--recurrence", action="store_true",
+                    help="gates must recur: both regimes in >= 3 of 4 chunks of the training window")
 parser.add_argument("--tag", default="", help="suffix of the output folder, e.g. '_constrained'")
 parser.add_argument("--seeds", type=int, default=4)
 parser.add_argument("--val-months", type=int, default=60)
@@ -153,6 +155,7 @@ for k, test_start in enumerate(TEST_STARTS):
         lf, rows_all[itr], y_all[itr], mom_all[itr, None], rows_all[va], y_all[va], mom_all[va, None],
         POOL, GP_EM, gate_gp=dict(max_complexity=args.gate_max_complexity), gate_pool=GATE_POOL,
         seed_exprs=SEED_EXPRS, n_iter=args.em_iterations, expert_parsimony=args.expert_parsimony, clip=clip,
+        recurrence=dict(n_chunks=4, min_chunks=3, min_chunk_share=0.1) if args.recurrence else None,
         log=lambda s: print(f"[{test_start}] {s}"),
     )
     model.fit(lf, rows_all[tr], y_all[tr], mom_all[tr, None])
@@ -235,7 +238,7 @@ with open(OUT / "results.md", "w") as f:
     f.write(f"- {len(y_all)} monthly samples ({months.min()} to {months.max()}), weekly grid of {weekly.height} Fridays, "
             f"{len(CHANNELS)} channels, {len(POOL)} initial terminals\n")
     f.write(f"- GP: {GP}; EM: {GP_EM}, {args.em_iterations} iterations, gate max complexity "
-            f"{args.gate_max_complexity}, expert parsimony {args.expert_parsimony}\n- OOS: {TEST_STARTS[0]} onwards, {n_oos} months, "
+            f"{args.gate_max_complexity}, expert parsimony {args.expert_parsimony}, recurrence {args.recurrence}\n- OOS: {TEST_STARTS[0]} onwards, {n_oos} months, "
             f"always-long hit rate {float(np.mean(yt > 0)):.3f}\n\n")
     f.write("## Out-of-sample metrics (pooled)\n\n" + overall.round(3).to_markdown() + "\n\n")
     f.write("## OOS R² vs training mean, per test block\n\n" + per_fold.round(3).to_markdown() + "\n\n")

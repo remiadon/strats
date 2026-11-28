@@ -1,0 +1,4 @@
+iteration,gate,tau,expert_1,expert_2,share_regime_1,switched,val_r2,fold
+0,ews1__usd__98 + vol__epu__27,2.9029771829893907,"ews1__mcap_gdp__69.2 + haar__epu__12*haar__usd__17*pdiv(haar__usd__17, lag__gpr__20)",ews2__gold__unrate__13 + ews2__term__gold__16.2 + haar__gold__5*vol__usd__39 + haar__term__5,0.5434782608695652,0.1956521739130435,-3.7138000488092233,2001-01-01
+1,-ews1__real3m__13*haar__m2__26,-2.1029539569240003,"ews1__usd__104*haar__epu__10*haar__usd__17*pdiv(haar__usd__17, lag__gpr__21)",ews2__epu__gold__17.2*haar__gold__4*vol__usd__38 + haar__epu__6 + haar__oil__17,0.5652173913043478,0.2608695652173913,-0.9494108168934294,2001-01-01
+2,-vol__m2__52,-1.4241430122610923,"ews1__usd__104*haar__epu__13*haar__usd__17*pdiv(haar__usd__17, lag__gpr__23)","-haar__usd__5*pdiv(haar__term__17, -haar__gold__4*vol__usd__38)",0.6739130434782609,0.21739130434782608,-1.41302832138446,2001-01-01

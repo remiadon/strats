@@ -89,9 +89,18 @@ class Switching:
         return sp.Piecewise((branches[0], self.gate > sp.Float(self.tau, digits)), (branches[1], True))
 
 
-def scan_threshold(g, F, y, base, min_share=0.3, quantiles=QUANTILES, refine=True):
+def recurs(z: np.ndarray, n_chunks: int = 4, min_chunks: int = 3, min_chunk_share: float = 0.1) -> bool:
+    """A regime must *recur*: both sides of the gate hold >= ``min_chunk_share`` of the months in at least
+    ``min_chunks`` of ``n_chunks`` contiguous chunks of the (time-ordered) sample. A gate that only splits the
+    sample into "early" and "late" is a time dummy, it says nothing about the next regime."""
+    shares = np.array([c.mean() for c in np.array_split(z, n_chunks)])
+    return int(np.sum(np.minimum(shares, 1 - shares) >= min_chunk_share)) >= min_chunks
+
+
+def scan_threshold(g, F, y, base, min_share=0.3, quantiles=QUANTILES, refine=True, recurrence: dict | None = None):
     """Best tau for gate values ``g`` given expert values ``F`` (n x 2): returns (tau, sse) or (nan, inf).
-    Coarse scan on ``quantiles``, then a finer one (0.5% steps) around the best coarse quantile."""
+    Coarse scan on ``quantiles``, then a finer one (0.5% steps) around the best coarse quantile.
+    ``recurrence``: kwargs of ``recurs``; splits failing it are rejected (rows must be in time order)."""
     best = (np.nan, np.inf, None)
     if not np.all(np.isfinite(g)):
         return best[:2]
@@ -99,6 +108,8 @@ def scan_threshold(g, F, y, base, min_share=0.3, quantiles=QUANTILES, refine=Tru
     def sse_at(tau):
         z = g > tau
         if min(z.mean(), 1 - z.mean()) < min_share:
+            return np.inf
+        if recurrence is not None and not recurs(z, **recurrence):
             return np.inf
         sse = 0.0
         for k, m in enumerate((z, ~z)):
@@ -120,12 +131,12 @@ def scan_threshold(g, F, y, base, min_share=0.3, quantiles=QUANTILES, refine=Tru
     return best[:2]
 
 
-def stump_gate(lf: LeafFrame, rows, y, base, candidates: list[sp.Symbol], min_share=0.3):
+def stump_gate(lf: LeafFrame, rows, y, base, candidates: list[sp.Symbol], min_share=0.3, recurrence=None):
     """One-leaf gate with base-only experts: the best single split of the sample, used to start EM."""
     G = lf.evaluate(list(candidates), rows)
     best = (None, np.nan, np.inf)
     for j, s in enumerate(candidates):
-        tau, sse = scan_threshold(G[:, j], None, y, base, min_share)
+        tau, sse = scan_threshold(G[:, j], None, y, base, min_share, recurrence=recurrence)
         if sse < best[2]:
             best = (s, tau, sse)
     return best
@@ -148,13 +159,16 @@ def fit_switching(
     min_share: float = 0.3,
     expert_parsimony: float = 4e-3,
     n_gate_candidates: int = 25,
+    recurrence: dict | None = None,
     clip=None,
     log=print,
 ) -> tuple[Switching, list[dict]]:
     gate_gp = {**gp, "max_complexity": 9, **(gate_gp or {})}
     gate_pool = pool if gate_pool is None else gate_pool
     bench = float(np.mean(y))
-    gate, tau, _ = stump_gate(lf, rows, y, base, gate_pool, min_share)
+    gate, tau, _ = stump_gate(lf, rows, y, base, gate_pool, min_share, recurrence)
+    if gate is None:  # no recurring single-leaf split: start from the best one regardless
+        gate, tau, _ = stump_gate(lf, rows, y, base, gate_pool, min_share)
     log(f"  EM init stump gate: {gate} > {tau:.3f}")
     model = Switching(gate, tau, (gate, gate))
     history, best = [], None
@@ -176,7 +190,7 @@ def fit_switching(
         hof_g = evolve_ts(lf, rows, r, w=np.abs(e) + 1e-12, base=None, pool=gate_pool, **gate_gp)
         cands = pd.concat([pareto_front(hof_g), hof_g.head(n_gate_candidates)]).drop_duplicates("expr")
         Gv = lf.evaluate(list(cands.expr), rows)
-        scans = [scan_threshold(Gv[:, j], F, y, base, min_share) for j in range(Gv.shape[1])]
+        scans = [scan_threshold(Gv[:, j], F, y, base, min_share, recurrence=recurrence) for j in range(Gv.shape[1])]
         j = int(np.argmin([s[1] for s in scans]))
         if np.isfinite(scans[j][1]):
             model = Switching(cands.expr.iloc[j], scans[j][0], tuple(experts)).fit(lf, rows, y, base)

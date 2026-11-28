@@ -161,6 +161,15 @@ def test_switching_recovers_gate():
     print(f"switching OK      : {pw}")
 
 
+def test_recurrence():
+    from .switching import recurs
+
+    early_late = np.r_[np.ones(100, bool), np.zeros(100, bool)]
+    alternating = np.tile(np.r_[np.ones(10, bool), np.zeros(10, bool)], 10)
+    assert not recurs(early_late) and recurs(alternating)
+    print("recurrence OK")
+
+
 if __name__ == "__main__":
     test_to_polars_matches_sympy()
     test_linear_scaling()
@@ -170,4 +179,5 @@ if __name__ == "__main__":
     test_fit_affine_partial_r2()
     test_evolve_ts_learns_half_life()
     test_switching_recovers_gate()
+    test_recurrence()
     print("\nALL SYMREG TESTS PASSED")
