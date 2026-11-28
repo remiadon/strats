@@ -15,6 +15,13 @@ dependencies = [
     "yfinance-pl>=0.7.2.2",
     #"git+https://github.com/aabadie/joblib-s3",
     "mcp",
+    "scikit-learn>=1.7.2",
+    "matplotlib>=3.10.9",
+    "statsmodels>=0.15.0",
+    "xlrd>=2.0.2",
+    "symkit",
+    "sympy>=1.14.0",
+    "tabulate>=0.10.0",
 ]
 [dependency-groups]
 dev = [
@@ -27,3 +34,6 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
+
+[tool.uv.sources]
+symkit = { git = "https://github.com/remiadon/symkit" }

@@ -1,0 +1,247 @@
+"""
+Symbolic regression on tabular (lagged) features, built on symkit's genetic-programming primitives.
+
+symkit (https://github.com/remiadon/symkit) provides random expression generation, subtree mutation,
+crossover and a complexity/fitness skyline, all on sympy expressions. Its sympy -> polars translation and its
+sklearn wrapper target polars 0.12, so this module brings:
+
+- ``to_polars``: a polars>=1 translation of sympy expressions (protected division / negative powers),
+- linear scaling (Keijzer, 2003): an expression ``f`` is scored by the best affine fit ``a + b * f`` to ``y``.
+  The search then only has to find the *shape* of the relationship and the fitness reduces to a (weighted)
+  ``corr(f, y)^2`` — the squared information coefficient, a natural fit for return forecasting,
+- per-generation evaluation of the whole population in a single lazy polars query (polars does the
+  common-subexpression elimination across individuals, which is the whole point of symkit),
+- a hall of fame across generations and a complexity / fitness Pareto front,
+- sample weights, used to fit regime-specific "experts".
+"""
+from __future__ import annotations
+
+import operator
+from dataclasses import dataclass, field
+from functools import lru_cache, reduce
+
+import numpy as np
+import pandas as pd
+import polars as pl
+import sympy as sp
+from sklearn.utils import check_random_state
+
+import symkit.population as skpop
+from symkit.expression import complexity
+from symkit.operators import add2, div2, mul2, pdiv, sub2
+
+BASES = (add2, sub2, mul2, div2)
+EPS = 1e-3
+
+
+def _add_in(population: set, element: sp.Expr) -> None:
+    """
+    Replacement for ``symkit.population.add_in``: upstream returns after inspecting the first ``Pow`` node,
+    so every expression containing a power (``x * x``, ``x / y`` once sympy rewrites it ...) gets rejected.
+    Here only non-integer exponents are rejected, and nested protected divisions stay capped.
+    """
+    if not isinstance(element, sp.Basic) or not element.free_symbols:
+        return
+    if any(not p.args[1].is_Integer for p in element.find(sp.Pow)):
+        return
+    if element.count(pdiv) > 2:
+        return
+    population.add(element)
+
+
+skpop.add_in = _add_in
+
+
+# --------------------------------------------------------------------------------------------- sympy -> polars
+@lru_cache(maxsize=200_000)
+def to_polars(expr: sp.Expr) -> pl.Expr:
+    if expr.is_Number:
+        return pl.lit(float(expr))
+    if expr.is_Symbol:
+        return pl.col(expr.name)
+    if isinstance(expr, pdiv):
+        x, y = map(to_polars, expr.args)
+        return pl.when(y.abs() > EPS).then(x / y).otherwise(pl.lit(1.0))
+    if expr.is_Add:
+        return reduce(operator.add, map(to_polars, expr.args))
+    if expr.is_Mul:
+        return reduce(operator.mul, map(to_polars, expr.args))
+    if expr.is_Pow:
+        base, exp = expr.args
+        b, n = to_polars(base), int(exp)
+        if n >= 0:
+            return b.pow(n)
+        return pl.when(b.abs() > EPS).then(b.pow(n)).otherwise(pl.lit(1.0))
+    raise NotImplementedError(f"no polars translation for {type(expr).__name__}: {expr}")
+
+
+def evaluate(exprs: list[sp.Expr], X: pl.DataFrame, batch: int = 400) -> np.ndarray:
+    """Evaluate expressions on ``X``; returns an (n_samples, n_exprs) float array (non-finite -> nan)."""
+    out = []
+    lf = X.lazy()
+    for i in range(0, len(exprs), batch):
+        chunk = exprs[i:i + batch]
+        res = lf.select([to_polars(e).cast(pl.Float64).alias(str(j)) for j, e in enumerate(chunk)]).collect()
+        out.append(res.to_numpy())
+    P = np.hstack(out) if out else np.empty((X.height, 0))
+    P[~np.isfinite(P)] = np.nan
+    return P
+
+
+def linear_scaling(P: np.ndarray, y: np.ndarray, w: np.ndarray | None = None):
+    """
+    Best weighted affine fit of each column of ``P`` to ``y``.
+
+    Returns ``(r2, a, b)`` arrays; ``r2`` is the weighted squared correlation (0 for constant / invalid columns).
+    """
+    n, k = P.shape
+    w = np.ones(n) if w is None else np.asarray(w, dtype=float)
+    w = w / w.sum()
+    bad = np.isnan(P).any(axis=0)
+    Pz = np.where(np.isnan(P), 0.0, P)
+    my = w @ y
+    mf = w @ Pz
+    dy = y - my
+    df = Pz - mf
+    cov = w @ (df * dy[:, None])
+    varf = w @ (df ** 2)
+    vary = w @ dy ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        b = np.where(varf > 1e-12, cov / varf, 0.0)
+        r2 = np.where(varf > 1e-12, cov ** 2 / (varf * vary), 0.0)
+    a = my - b * mf
+    r2[bad] = 0.0
+    return r2, a, b
+
+
+# --------------------------------------------------------------------------------------------- scaling
+@dataclass
+class MinMax:
+    """Maps every feature to [1, 2] on the training window: additive combinations are unit-free and
+    denominators stay away from zero, which keeps protected division from producing spikes out-of-sample."""
+    lo: dict = field(default_factory=dict)
+    hi: dict = field(default_factory=dict)
+
+    def fit(self, X: pl.DataFrame) -> "MinMax":
+        self.lo = X.min().row(0, named=True)
+        self.hi = X.max().row(0, named=True)
+        return self
+
+    def transform(self, X: pl.DataFrame) -> pl.DataFrame:
+        return X.select(
+            [((pl.col(c) - self.lo[c]) / max(self.hi[c] - self.lo[c], 1e-12) + 1.0).alias(c) for c in X.columns]
+        )
+
+    def to_raw(self, expr: sp.Expr, digits: int = 4) -> sp.Expr:
+        """Rewrite an expression of scaled features into raw units."""
+        subs = {
+            s: 1 + (s - self.lo[s.name]) / (self.hi[s.name] - self.lo[s.name])
+            for s in expr.free_symbols
+        }
+        return sp.simplify(expr.xreplace(subs)).evalf(digits)
+
+
+# --------------------------------------------------------------------------------------------- GP
+def _evolve_one(
+    X: pl.DataFrame,
+    y: np.ndarray,
+    w: np.ndarray | None,
+    population_size: int,
+    generations: int,
+    max_complexity: int,
+    parsimony: float,
+    init_size: tuple[int, int],
+    p_float: float,
+    crossover_ratio: float,
+    subtree_ratio: float,
+    seed: int,
+) -> pd.DataFrame:
+    import warnings
+
+    # symkit sorts sympy expressions inside pd.Index.difference, pandas warns they are not orderable
+    warnings.filterwarnings("ignore", message="cannot determine truth value")
+    rs = check_random_state(seed)
+    symbols = list(sp.symbols(list(X.columns)))
+    population = skpop.populate(
+        BASES, symbols, random_state=rs, population_size=population_size,
+        expression_size_bounds=init_size, p_float=p_float,
+    )
+    cache: dict[sp.Expr, tuple[float, float, float, int]] = {}  # expr -> (r2, a, b, complexity)
+    for _ in range(generations):
+        new = [e for e in population if e not in cache]
+        if new:
+            P = evaluate(new, X)
+            r2, a, b = linear_scaling(P, y, w)
+            for e, *vals in zip(new, r2, a, b):
+                cache[e] = (*vals, complexity(e))
+        fit = {}
+        for e in population:
+            r2, _, _, c = cache[e]
+            fit[e] = r2 - parsimony * c if c <= max_complexity else -np.inf
+        fitness = pd.Series(fit, dtype=float)
+        population = skpop.get_next_generation(
+            fitness, BASES, symbols, rs, crossover_ratio, subtree_ratio, size=population_size, p_float=p_float,
+        )
+    return pd.DataFrame(
+        [(e, *v) for e, v in cache.items() if v[3] <= max_complexity],
+        columns=["expr", "r2", "a", "b", "complexity"],
+    )
+
+
+def pareto_front(hof: pd.DataFrame) -> pd.DataFrame:
+    """Best expression per complexity, kept only if it beats every simpler one."""
+    best = hof.sort_values("r2", ascending=False).drop_duplicates("complexity").sort_values("complexity")
+    keep = best["r2"] > best["r2"].cummax().shift(1, fill_value=-np.inf)
+    return best[keep].reset_index(drop=True)
+
+
+def evolve(
+    X: pl.DataFrame,
+    y: np.ndarray,
+    w: np.ndarray | None = None,
+    *,
+    population_size: int = 400,
+    generations: int = 30,
+    max_complexity: int = 15,
+    parsimony: float = 1e-3,
+    init_size: tuple[int, int] = (2, 7),
+    p_float: float = 0.05,
+    crossover_ratio: float = 0.4,
+    subtree_ratio: float = 0.3,
+    seeds: tuple[int, ...] = (0, 1, 2, 3),
+    n_jobs: int = 4,
+) -> pd.DataFrame:
+    """
+    Run one GP per seed (in parallel) and merge their halls of fame.
+
+    Returns every distinct evaluated expression with its train fitness (linear-scaled r2), affine coefficients
+    and complexity. Use ``pareto_front`` to reduce it.
+    """
+    from joblib import Parallel, delayed
+
+    y = np.asarray(y, dtype=float)
+    kw = dict(
+        population_size=population_size, generations=generations, max_complexity=max_complexity,
+        parsimony=parsimony, init_size=init_size, p_float=p_float,
+        crossover_ratio=crossover_ratio, subtree_ratio=subtree_ratio,
+    )
+    runs = Parallel(n_jobs=min(n_jobs, len(seeds)))(delayed(_evolve_one)(X, y, w, seed=s, **kw) for s in seeds)
+    hof = pd.concat(runs, ignore_index=True)
+    return hof.sort_values("r2", ascending=False).drop_duplicates("expr").reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------------------------- metrics
+def r2_oos(y: np.ndarray, yhat: np.ndarray, benchmark: np.ndarray | float = 0.0, w: np.ndarray | None = None) -> float:
+    """Campbell-Thompson out-of-sample R^2 against a benchmark forecast (0 or the training mean)."""
+    w = np.ones_like(y) if w is None else w
+    return 1 - np.sum(w * (y - yhat) ** 2) / np.sum(w * (y - benchmark) ** 2)
+
+
+def ic(y: np.ndarray, yhat: np.ndarray) -> float:
+    if np.std(yhat) < 1e-12:
+        return 0.0
+    return float(np.corrcoef(y, yhat)[0, 1])
+
+
+def hit_rate(y: np.ndarray, yhat: np.ndarray) -> float:
+    return float(np.mean(np.sign(y) == np.sign(yhat)))
