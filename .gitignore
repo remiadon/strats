@@ -5,4 +5,5 @@ data/
 **/__pycache__/
 metrics/
 *.json
-*.parquetjoblib_cache/
+*.parquet
+joblib_cache/
