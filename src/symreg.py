@@ -97,7 +97,11 @@ def _subtree_mutation(expr, functions, symbols, random_state, p_float=0.2):
     to_replace = expr.args[random_state.randint(len(expr.args))]
     size = complexity(to_replace)
     meth = _random_expr_full if random_state.randint(2) else _random_expr_grow
-    return expr.xreplace({to_replace: meth(functions, symbols, size=size, random_state=random_state, p_float=p_float)})
+    try:
+        new = meth(functions, symbols, size=size, random_state=random_state, p_float=p_float)
+        return expr.xreplace({to_replace: new})
+    except (TypeError, ValueError, RecursionError):  # e.g. a kernel parameter replaced by a sub-tree
+        return expr
 
 
 def _crossover(donor, receiver, random_state):
@@ -109,7 +113,10 @@ def _crossover(donor, receiver, random_state):
     """
     to_replace = skexpr.get_subtree(receiver, start=1, random_state=random_state)
     replace = skexpr.get_subtree(donor, start=0, random_state=random_state)
-    return receiver.xreplace({to_replace: replace})
+    try:
+        return receiver.xreplace({to_replace: replace})
+    except (TypeError, ValueError, RecursionError):  # e.g. a kernel parameter replaced by a sub-tree
+        return receiver
 
 
 skpop.add_in = _add_in
@@ -489,9 +496,12 @@ def _evolve_ts_one(
                     population.add(best)
                     pool.extend(t for t in params.new_terminals(best) if t not in pool)
         fitness = pd.Series({e: fit(e) for e in population}, dtype=float)
-        population = set(skpop.get_next_generation(
-            fitness, list(bases), pool, rs, crossover_ratio, subtree_ratio, size=population_size, p_float=p_float,
-        ))
+        try:
+            population = set(skpop.get_next_generation(
+                fitness, list(bases), pool, rs, crossover_ratio, subtree_ratio, size=population_size, p_float=p_float,
+            ))
+        except (TypeError, ValueError, RecursionError) as exc:  # a sympy corner case must not kill a long run
+            warnings.warn(f"generation skipped: {type(exc).__name__}: {exc}")
         # parameter mutation on a share of the offspring
         mutated = set()
         for e in population:

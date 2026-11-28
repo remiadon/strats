@@ -78,7 +78,7 @@ def _shuffle(u, h):
     if len(u.args) != 2:
         return None
     for a, e in (u.args, u.args[::-1]):
-        if isinstance(e, EW) and e.args[0] == a and abs(float(e.args[1]) - 2 * float(h)) < 1e-9:
+        if isinstance(e, EW) and e.args[1].is_Number and e.args[0] == a and abs(float(e.args[1]) - 2 * float(h)) < 1e-9:
             return e ** 2 / 2 + EW(a ** 2, h) / 2
     return None
 
