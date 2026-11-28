@@ -35,17 +35,19 @@ from . import kernels
 
 BASES = (add2, sub2, mul2, div2)
 EPS = 1e-3
+MAX_POW = 3  # x*x*x is fine, x**16 (crossover duplicating a factor) is numerical bloat
 
 
 def _add_in(population: set, element: sp.Expr) -> None:
     """
     Replacement for ``symkit.population.add_in``: upstream returns after inspecting the first ``Pow`` node,
     so every expression containing a power (``x * x``, ``x / y`` once sympy rewrites it ...) gets rejected.
-    Here only non-integer exponents are rejected, and nested protected divisions stay capped.
+    Here only non-integer exponents and powers beyond ``MAX_POW`` are rejected, nested protected divisions stay
+    capped, and time-series kernels must be valid (``kernels.is_valid``).
     """
     if not isinstance(element, sp.Basic) or not element.free_symbols:
         return
-    if any(not p.args[1].is_Integer for p in element.find(sp.Pow)):
+    if any(not p.args[1].is_Integer or abs(int(p.args[1])) > MAX_POW for p in element.find(sp.Pow)):
         return
     if element.count(pdiv) > 2:
         return

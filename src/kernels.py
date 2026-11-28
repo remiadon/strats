@@ -180,6 +180,8 @@ def is_valid(expr: sp.Expr, max_kernels: int = 8, h_max: float = H_BOUNDS[1], la
              max_tree: int = 80) -> bool:
     if tree_size(expr, max_tree) > max_tree:
         return False
+    if any(not p.args[1].is_Integer or abs(int(p.args[1])) > 3 for p in expr.atoms(sp.Pow)):
+        return False
     nodes = kernel_nodes(expr)
     if len(nodes) > max_kernels:
         return False
