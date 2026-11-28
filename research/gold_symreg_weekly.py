@@ -50,17 +50,22 @@ parser.add_argument("--generations", type=int, default=30)
 parser.add_argument("--em-population", type=int, default=400)
 parser.add_argument("--em-generations", type=int, default=20)
 parser.add_argument("--em-iterations", type=int, default=3)
+parser.add_argument("--em-max-complexity", type=int, default=12)
+parser.add_argument("--gate-max-complexity", type=int, default=9)
+parser.add_argument("--expert-parsimony", type=float, default=4e-3)
+parser.add_argument("--tag", default="", help="suffix of the output folder, e.g. '_constrained'")
 parser.add_argument("--seeds", type=int, default=4)
 parser.add_argument("--val-months", type=int, default=60)
 parser.add_argument("--out", default=str(ROOT / "research" / "gold_symreg_weekly"))
 args, _ = parser.parse_known_args()
 
 H = args.horizon
-OUT = pathlib.Path(args.out) / f"h{H}"
+OUT = pathlib.Path(args.out) / f"h{H}{args.tag}"
 OUT.mkdir(parents=True, exist_ok=True)
 SEEDS = tuple(range(args.seeds))
 GP = dict(population_size=args.population, generations=args.generations, max_complexity=15, seeds=SEEDS)
-GP_EM = dict(population_size=args.em_population, generations=args.em_generations, max_complexity=12, seeds=SEEDS)
+GP_EM = dict(population_size=args.em_population, generations=args.em_generations, max_complexity=args.em_max_complexity,
+             seeds=SEEDS)
 TEST_STARTS = ["2001-01-01", "2006-01-01", "2011-01-01", "2016-01-01", "2021-01-01"]
 CHANNELS = PATH_CHANNELS + STATIONARY_CHANNELS
 
@@ -146,7 +151,8 @@ for k, test_start in enumerate(TEST_STARTS):
 
     model, hist = fit_switching(
         lf, rows_all[itr], y_all[itr], mom_all[itr, None], rows_all[va], y_all[va], mom_all[va, None],
-        POOL, GP_EM, gate_pool=GATE_POOL, seed_exprs=SEED_EXPRS, n_iter=args.em_iterations, clip=clip,
+        POOL, GP_EM, gate_gp=dict(max_complexity=args.gate_max_complexity), gate_pool=GATE_POOL,
+        seed_exprs=SEED_EXPRS, n_iter=args.em_iterations, expert_parsimony=args.expert_parsimony, clip=clip,
         log=lambda s: print(f"[{test_start}] {s}"),
     )
     model.fit(lf, rows_all[tr], y_all[tr], mom_all[tr, None])
@@ -228,7 +234,8 @@ with open(OUT / "results.md", "w") as f:
     f.write(f"# Gold {H}m forward log return: weekly kernels, momentum base, symbolic switching regression\n\n")
     f.write(f"- {len(y_all)} monthly samples ({months.min()} to {months.max()}), weekly grid of {weekly.height} Fridays, "
             f"{len(CHANNELS)} channels, {len(POOL)} initial terminals\n")
-    f.write(f"- GP: {GP}; EM: {GP_EM}, {args.em_iterations} iterations\n- OOS: {TEST_STARTS[0]} onwards, {n_oos} months, "
+    f.write(f"- GP: {GP}; EM: {GP_EM}, {args.em_iterations} iterations, gate max complexity "
+            f"{args.gate_max_complexity}, expert parsimony {args.expert_parsimony}\n- OOS: {TEST_STARTS[0]} onwards, {n_oos} months, "
             f"always-long hit rate {float(np.mean(yt > 0)):.3f}\n\n")
     f.write("## Out-of-sample metrics (pooled)\n\n" + overall.round(3).to_markdown() + "\n\n")
     f.write("## OOS R² vs training mean, per test block\n\n" + per_fold.round(3).to_markdown() + "\n\n")

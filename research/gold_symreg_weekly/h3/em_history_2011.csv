@@ -1,0 +1,4 @@
+iteration,gate,tau,expert_1,expert_2,share_regime_1,switched,val_r2,fold
+0,vol__cpi_yoy__13,1.208742235961532,ews1__gpr__26 + ews1__real3m__34.8 + ews2__gold__usd__26*lag__credit__26 + vol__usd__36,"ews2__gold__nasdaq__17.3 + ews2__mcap_gdp__gold__12.3 + vol__cpi_yoy__10 + pdiv(ews2__term__gold__34.6, lag__nfci__26)",0.6192660550458715,0.03211009174311927,-1.0225868838576897,2011-01-01
+1,vol__cpi_yoy__13,1.2080114679871685,ews1__gpr__19.5 + ews1__real3m__39 + ews2__gold__usd__26.1*lag__credit__26 + vol__usd__52,ews1__gold__5.13*ews1__gpr__24.7*ews2__gold__epu__9.75 + ews1__oil__9.75 + ews2__gold__gpr__23.9,0.6238532110091743,0.0045871559633027525,-1.1630271108781236,2011-01-01
+2,vol__cpi_yoy__13,1.2065563000002717,ews1__gpr__17.3 + ews1__tb3__13 + ews2__gold__usd__37*lag__credit__26 + vol__usd__52,ews1__gold__5.32*ews2__gold__epu__9.75 + ews1__gpr__26 + ews1__oil__8.64 + ews2__gold__gpr__25.6,0.6284403669724771,0.0045871559633027525,-1.2202696465063418,2011-01-01
