@@ -165,7 +165,21 @@ def kernel_nodes(expr: sp.Expr) -> list[sp.Expr]:
     return sorted(expr.atoms(EW, Lag), key=sp.default_sort_key)
 
 
-def is_valid(expr: sp.Expr, max_kernels: int = 8, h_max: float = H_BOUNDS[1], lag_max: int = LAG_BOUNDS[1]) -> bool:
+def tree_size(expr: sp.Expr, limit: int) -> int:
+    """Node count of the expression *tree*, stopping early past ``limit``. The DAG complexity used for fitness
+    counts shared sub-expressions once, so trees could otherwise grow exponentially deep under crossover."""
+    n, stack = 0, [expr]
+    while stack and n <= limit:
+        e = stack.pop()
+        n += 1
+        stack.extend(e.args)
+    return n
+
+
+def is_valid(expr: sp.Expr, max_kernels: int = 8, h_max: float = H_BOUNDS[1], lag_max: int = LAG_BOUNDS[1],
+             max_tree: int = 80) -> bool:
+    if tree_size(expr, max_tree) > max_tree:
+        return False
     nodes = kernel_nodes(expr)
     if len(nodes) > max_kernels:
         return False
